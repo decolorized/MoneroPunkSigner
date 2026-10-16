@@ -53,12 +53,22 @@ ColdPunk is the firmware for the hardware side: an ESP32-S3 with a display (touc
 or buttons) that keeps the seed, computes key images, and signs with CLSAG and
 Bulletproofs+ after confirmation on its own screen. The seed, passphrase and
 private spend key never leave the device. The private view key leaves only on a
-PC request that you confirm on the device.
+PC request that you confirm on the device (or, on boards with a microSD slot -
+ES3C28P and Waveshare Touch-LCD-2 - as a text file on the SD card when you
+choose that on the device).
 
 The firmware, supported boards, build instructions and the protocol
 specification live in the **[ColdPunk repository](https://github.com/decolorized/ColdPunk)**: see its
 [README](https://github.com/decolorized/ColdPunk#readme) and
 [`tools/docs/usb_link_protocol.md`](https://github.com/decolorized/ColdPunk/blob/HEAD/tools/docs/usb_link_protocol.md).
+
+Why it matters: ColdPunk signs the **whole transaction on the device in one
+pass**. All CLSAG signatures and the Bulletproofs+ proof are computed there,
+from Feather's standard unsigned transaction file. With Ledger and Trezor, the
+host wallet drives a long interactive signing protocol and holds part of the
+intermediate state. As far as we could find, ColdPunk is also the first Monero
+signer on an ESP32-S3. Details and sources are in the
+[ColdPunk README](https://github.com/decolorized/ColdPunk#key-advantages).
 
 USB identification: VID `0x303A`, PIDs `0x4024`, `0x4025`, `0x1001`, HID usage
 page `0xFF00`. MoneroPunkSigner and the firmware must use the same protocol
@@ -96,6 +106,29 @@ these. Every result needs a *Yes* on the device.
 4. **View transaction** shows the signed transaction for review and broadcast.
 
 Files still work: switch the method on any step.
+
+### 4. Without USB: the microSD card
+
+On boards with a microSD slot (ES3C28P, Waveshare Touch-LCD-2) the device can
+take Feather's files from a FAT32 card instead of HID. This needs plain Feather
+file export, so it works with upstream Feather too.
+
+1. In the wizard choose the method **Files** and press **Export to file**
+   (`<wallet>_<time>_outputs` or `<time>_unsigned_monero_tx`). Save it to the
+   **root** of the card.
+2. Put the card into the device and open the wallet there: **SD card files**.
+   Only files the device can process are listed, newest first. The list
+   follows the card: pull it out and put it back while the list is open.
+3. Pick the file and confirm on the device, as with HID (check every full
+   address before signing).
+4. The result (`..._keyImages` or `..._signed_monero_tx`) is written next to
+   the source file, with its date. Move the card back to the PC and use
+   **Import from file** on the next wizard step.
+
+For the watch-only wallet, **View key to SD card** in the device's wallet menu
+writes `<wallet>_viewonly.txt` with the address, the private view key and the
+restore height for *Restore wallet from keys → View Only*. Anyone who reads
+that file sees all incoming payments, so delete it after use.
 
 ---
 
@@ -179,7 +212,7 @@ symlink. Re-plug the device afterwards.
 
 | Message | Meaning / fix |
 | :--- | :--- |
-| `HID device not found` | Cable is charge-only, the device is not unlocked yet (its USB starts only after the device password), or no udev rule on Linux. |
+| `HID device not found` | Cable is charge-only, the device is not unlocked yet (its USB starts only after the account password), or no udev rule on Linux. |
 | `Device is locked` / `Wallet is not open on the device` | Unlock ColdPunk and open the wallet. |
 | `The device is busy…` | Finish or cancel the pending screen on the device. |
 | `Declined on the device` | *No* was pressed on the device. |
