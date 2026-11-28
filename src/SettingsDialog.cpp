@@ -7,6 +7,10 @@
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QFileDialog>
+#include <QFormLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QSpinBox>
 #include <QMessageBox>
 
 #include "libwalletqt/WalletManager.h"
@@ -186,6 +190,9 @@ void Settings::setupNetworkTab() {
         this->enableWebsocket(checked);
     });
 
+    // Exchange rates
+    this->setupRatesTab();
+
     // Overview
     ui->checkBox_offlineMode->setChecked(conf()->get(Config::offlineMode).toBool());
     connect(ui->checkBox_offlineMode, &QCheckBox::toggled, [this](bool checked){
@@ -193,6 +200,82 @@ void Settings::setupNetworkTab() {
         emit offlineMode(checked);
         this->enableWebsocket(!checked);
     });
+}
+
+void Settings::setupRatesTab() {
+    auto *tab = new QWidget(this);
+    auto *layout = new QVBoxLayout(tab);
+
+    auto *info = new QLabel("Exchange rates are normally provided by the Feather websocket service. "
+                            "If it is unavailable, rates can be fetched directly from public APIs of exchanges "
+                            "and aggregators. If the selected source fails, the other sources are tried in order.\n\n"
+                            "Note: some APIs may block Tor exit nodes.", tab);
+    info->setWordWrap(true);
+    layout->addWidget(info);
+
+    auto *form = new QFormLayout();
+    auto *comboCrypto = new QComboBox(tab);
+    auto *comboFiat = new QComboBox(tab);
+    auto *spinInterval = new QSpinBox(tab);
+    spinInterval->setRange(1, 240);
+    spinInterval->setSuffix(" min");
+
+    for (const auto &src : RatesProvider::cryptoSources()) {
+        comboCrypto->addItem(src.name, src.id);
+    }
+    for (const auto &src : RatesProvider::fiatSources()) {
+        comboFiat->addItem(src.name, src.id);
+    }
+
+    int idx = comboCrypto->findData(conf()->get(Config::ratesSourceCrypto).toString());
+    comboCrypto->setCurrentIndex(idx >= 0 ? idx : 0);
+    idx = comboFiat->findData(conf()->get(Config::ratesSourceFiat).toString());
+    comboFiat->setCurrentIndex(idx >= 0 ? idx : 0);
+    spinInterval->setValue(conf()->get(Config::ratesUpdateInterval).toInt());
+
+    form->addRow("Crypto prices source:", comboCrypto);
+    form->addRow("Fiat rates source:", comboFiat);
+    form->addRow("Update interval:", spinInterval);
+    layout->addLayout(form);
+
+    auto *btnRefresh = new QPushButton("Update rates now", tab);
+    auto *btnLayout = new QHBoxLayout();
+    btnLayout->addWidget(btnRefresh);
+    btnLayout->addStretch();
+    layout->addLayout(btnLayout);
+
+    auto *status = new QLabel(tab);
+    status->setWordWrap(true);
+    status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(status);
+    layout->addStretch();
+
+    RatesProvider *provider = appData()->ratesProvider;
+    auto updateStatus = [status, provider]{
+        status->setText(provider->statusText());
+    };
+    updateStatus();
+    connect(provider, &RatesProvider::statusChanged, status, updateStatus);
+
+    connect(comboCrypto, QOverload<int>::of(&QComboBox::currentIndexChanged), [comboCrypto, provider](int index){
+        conf()->set(Config::ratesSourceCrypto, comboCrypto->itemData(index).toString());
+        provider->onSettingsChanged();
+    });
+    connect(comboFiat, QOverload<int>::of(&QComboBox::currentIndexChanged), [comboFiat, provider](int index){
+        conf()->set(Config::ratesSourceFiat, comboFiat->itemData(index).toString());
+        provider->onSettingsChanged();
+    });
+    connect(spinInterval, &QSpinBox::editingFinished, [spinInterval, provider]{
+        if (spinInterval->value() == conf()->get(Config::ratesUpdateInterval).toInt()) {
+            return;
+        }
+        conf()->set(Config::ratesUpdateInterval, spinInterval->value());
+        provider->onSettingsChanged();
+    });
+    connect(btnRefresh, &QPushButton::clicked, provider, &RatesProvider::refresh);
+
+    int websocketTab = ui->tabWidget_network->indexOf(ui->tab_websocket);
+    ui->tabWidget_network->insertTab(websocketTab + 1, tab, "Rates");
 }
 
 void Settings::setupStorageTab() {
@@ -417,4 +500,4 @@ void Settings::enableWebsocket(bool enabled) {
     emit websocketStatusChanged(enabled);
 }
 
-Settings::~Settings() = default;
+Settings::~Settings() = default;

@@ -139,6 +139,11 @@ public:
         // Tickers
         tickers,
         tickersShowFiatBalance,
+
+        // Exchange rates (see RatesProvider)
+        ratesSourceCrypto,
+        ratesSourceFiat,
+        ratesUpdateInterval, // minutes
     };
 
     enum PrivacyLevel {

@@ -8,6 +8,7 @@
 #include <QPointer>
 
 #include "prices.h"
+#include "RatesProvider.h"
 #include "RestoreHeightLookup.h"
 
 class AppData : public QObject {
@@ -18,6 +19,7 @@ public:
     static AppData* instance();
 
     Prices prices;
+    RatesProvider *ratesProvider;
     QMap<NetworkType::Type, int> heights;
     QMap<NetworkType::Type, RestoreHeightLookup*> restoreHeights;
 

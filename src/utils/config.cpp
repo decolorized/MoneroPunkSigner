@@ -128,6 +128,10 @@ static const QHash<Config::ConfigKey, ConfigDirective> configStrings = {
 
         {Config::tickers, {QS("tickers"), QStringList{"XMR", "BTC", "XMR/BTC"}}},
         {Config::tickersShowFiatBalance, {QS("tickersShowFiatBalance"), true}},
+
+        {Config::ratesSourceCrypto, {QS("ratesSourceCrypto"), "auto"}},
+        {Config::ratesSourceFiat, {QS("ratesSourceFiat"), "auto"}},
+        {Config::ratesUpdateInterval, {QS("ratesUpdateInterval"), 5}},
 };
 
 

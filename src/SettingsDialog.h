@@ -55,6 +55,7 @@ private slots:
 private:
     void setupAppearanceTab();
     void setupNetworkTab();
+    void setupRatesTab();
     void setupStorageTab();
     void setupDisplayTab();
     void setupMemoryTab();

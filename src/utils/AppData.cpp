@@ -10,11 +10,15 @@
 
 AppData::AppData(QObject *parent)
     : QObject(parent)
+    , ratesProvider(new RatesProvider(this))
 {
     this->initRestoreHeights();
 
-    connect(websocketNotifier(), &WebsocketNotifier::CryptoRatesReceived, &this->prices, &Prices::cryptoPricesReceived);
-    connect(websocketNotifier(), &WebsocketNotifier::FiatRatesReceived, &this->prices, &Prices::fiatPricesReceived);
+    // Rates: websocket -> RatesProvider (adds fallback to exchange APIs / user-selected source) -> Prices
+    connect(websocketNotifier(), &WebsocketNotifier::CryptoRatesReceived, ratesProvider, &RatesProvider::onWebsocketCryptoRates);
+    connect(websocketNotifier(), &WebsocketNotifier::FiatRatesReceived, ratesProvider, &RatesProvider::onWebsocketFiatRates);
+    connect(ratesProvider, &RatesProvider::cryptoRatesReceived, &this->prices, &Prices::cryptoPricesReceived);
+    connect(ratesProvider, &RatesProvider::fiatRatesReceived, &this->prices, &Prices::fiatPricesReceived);
     connect(websocketNotifier(), &WebsocketNotifier::BlockHeightsReceived, this, &AppData::onBlockHeightsReceived);
 }
 
