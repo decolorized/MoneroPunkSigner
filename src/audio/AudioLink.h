@@ -3,8 +3,9 @@
 //
 // AudioLink — звуковой линк CPA1 с ColdPunk (ColdPunk tools/docs/audio_link.md).
 //
-// Один на всё приложение (instance()): подключение, сверка 6-значного кода
-// ОДИН раз, дальше сессия живёт до «Отключить» или потери связи. Любые
+// Один на всё приложение (instance()): подключение, ввод 6-значного кода с
+// экрана устройства ОДИН раз (v4.4: ПК свой код не показывает, а проверяет
+// введённый, §10.1), дальше сессия живёт до «Отключить» или потери связи. Любые
 // операции протокола 3 (HidOperation, визард) идут через AudioTransport
 // поверх текущего линка и не начинают новое рукопожатие.
 //
@@ -33,6 +34,8 @@
 #include "AudioBackend.h"
 #include "ITransport.h"
 
+struct cpa1_pc;   // src/cpa1/cpa1_pc.h
+
 namespace MwAudio {
 
 class AudioLink : public QObject
@@ -43,7 +46,7 @@ public:
     enum State {
         Idle = 0,       // не подключено
         Calling,        // ждём ответа устройства (HELLO); громкость растёт по шагам
-        Code,           // показать код, пользователь жмёт «Совпадает» на устройстве
+        Code,           // ввести код с экрана устройства, затем «Совпадает» на устройстве
         Ready,          // код подтверждён, канал зашифрован
         Lost,           // связь потеряна / сессия закрыта (см. lastError())
     };
@@ -51,7 +54,10 @@ public:
 
     struct Stats {
         State   state = Idle;
-        QString code;                 // "891 803"
+        QString code;                 // "891 803", только после верного ввода
+        bool    codeOk = false;       // код введён верно
+        bool    devConfirmed = false; // на устройстве нажали «Совпадает»
+        int     codeTriesLeft = 3;
         int     profTx = 2, ctrlTx = 1, profRx = 0;
         float   levelDbfs = -36.0f;   // моя громкость
         float   snrDb = 0.0f;         // ОСШ ответа устройства
@@ -70,8 +76,16 @@ public:
     // maxVolumePct — «Макс. громкость» 10..100 (70 = −9 dBFS).
     bool connectLink(std::unique_ptr<AudioBackend> backend, int maxVolumePct,
                      const QString &programName, QString *error);
-    // «Отключить»: SEALED{CLOSE} устройству (если сессия есть), стоп звука.
+    // «Отключить»: SEALED{CLOSE} устройству (если сессия есть), до
+    // подтверждения — ABORT(2) («Отмена», §10.4), стоп звука.
     void disconnectLink();
+
+    // v4.4 (§10.1): пользователь ввёл код с экрана устройства. Пробелы и
+    // прочее игнорируются. Любой поток; ответ сразу.
+    enum CodeResult { CodeOk = 0, CodeWrong, CodeFailed, CodeFormat, CodeNotNow };
+    CodeResult enterCode(const QString &typed, int *triesLeft = nullptr);
+    // Срок на ввод кода и «Совпадает» (T_CODE, как у BLE-клиента: устройство ждёт 120 с).
+    static constexpr int kCodeTimeoutMs = 125000;
 
     State   state() const { return State(m_state.load()); }
     bool    isReady() const { return state() == Ready; }
@@ -93,7 +107,8 @@ public:
 
 signals:
     void stateChanged(int state);
-    void codeReady(const QString &code);
+    void codeRequested();                 // REVEAL отправлен: просить ввести код
+    void codeAccepted(const QString &code);   // код введён верно
     void statsChanged();
     // Подсказка пользователю (§14 п. 9). Одна и та же — один раз за подключение.
     void hint(const QString &text);
@@ -109,6 +124,9 @@ private:
     void emitHint(const QString &text);
 
     std::unique_ptr<AudioBackend> m_backend;
+    std::mutex        m_pcMx;               // ядро cpa1_pc (поток линка и enterCode)
+    ::cpa1_pc        *m_pc = nullptr;
+    std::atomic_bool  m_kick{false};        // разбудить паузу опроса
     std::thread       m_thread;
     std::atomic_bool  m_stop{false};
     std::atomic_int   m_state{Idle};

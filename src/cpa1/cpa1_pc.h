@@ -57,8 +57,9 @@ bool cpa1_os_random(void* out, size_t n);
 
 typedef enum {
     CPA1_PC_HELLO = 0,         // HELLO sent, waiting for HELLO_R (device not heard yet)
-    CPA1_PC_SAS,               // REVEAL sent, keys derived: show the code, the user presses on the device
-    CPA1_PC_READY,             // CONFIRMED opened: protocol 3 runs
+    CPA1_PC_SAS,               // REVEAL sent, keys derived: the user types the code from the
+                               // device screen (cpa1_pc_enter_code) and presses on the device
+    CPA1_PC_READY,             // CONFIRMED opened AND the code typed correctly: protocol 3 runs
     CPA1_PC_ABORTED,           // ABORT sent or received (abort_reason)
     CPA1_PC_CLOSED,            // cipher / counter failure, CLOSE received or sent
     CPA1_PC_LOST               // cpa1_pc_turn_end() gave up (lost_reason)
@@ -76,7 +77,7 @@ typedef struct {
     cpa1_pc_state_t state;
     cpa1_pc_lost_t  lost_reason;
     uint8_t  abort_reason;     // ABORT / CLOSE code, §10.2
-    char     sas[8];           // "891803" once the keys exist, else ""
+    char     sas[8];           // "891803" only after the code was typed correctly (v4.4), else ""
     uint32_t link_id;
     uint8_t  dev_max_prof;     // from HELLO_R (9 before it)
     uint8_t  prof_tx, ctrl_tx; // my profiles for the next burst
@@ -95,6 +96,12 @@ typedef struct {
     uint32_t blocks_rx, blocks_bad, acks_bad_tag, foreign;
     unsigned lost_count;       // turns without progress so far (of N_LOST)
     bool     hint_quiet;       // §14 p.9: at max volume the device hears us very quietly
+    // v4.4 (§10.1, §10.4): the code is typed on the PC
+    bool     code_ok;          // typed correctly
+    bool     dev_confirmed;    // SEALED{CONFIRMED} opened
+    bool     code_failed;      // 3 wrong codes in a row: ABORT(2) / CLOSE(2) sent
+    uint8_t  code_tries_left;  // wrong codes still allowed (3 at the start)
+    bool     last_burst;       // the burst just built carries our ABORT/CLOSE: no answer expected
 } cpa1_pc_status_t;
 
 typedef struct cpa1_pc cpa1_pc_t;
@@ -110,16 +117,31 @@ cpa1_pc_t* cpa1_pc_create_ex(const cpa1_pc_port_t* port, unsigned max_vol_pct, c
 void       cpa1_pc_destroy(cpa1_pc_t* p);     // wipes keys and buffers
 
 // ---- protocol 3 (§11): whole messages, as over USB
-// Queues one message (header + payload + CRC). Before CONFIRMED it waits in
-// the queue (no SEALED before CONFIRMED, §10.4). False: session ended / too long / no room.
+// Queues one message (header + payload + CRC). Until CONFIRMED is opened AND
+// the code is typed correctly it waits in the queue (no SEALED before both, §10.4 v4.4). False: session ended / too long / no room.
 bool   cpa1_pc_send(cpa1_pc_t* p, const uint8_t* msg, size_t n);
 // Length of the next received message (0 = none).
 size_t cpa1_pc_peek(const cpa1_pc_t* p);
 // Takes the next message; returns its length, 0 = none or cap too small.
 size_t cpa1_pc_recv(cpa1_pc_t* p, uint8_t* out, size_t cap);
-// Ends the session: queues SEALED{CLOSE reason} (only when READY). Play one
-// more cpa1_pc_build() burst to deliver it; the state becomes CLOSED.
+// Ends the session. Before CONFIRMED: plain ABORT(reason) (Cancel = 2).
+// After CONFIRMED (the device ignores plain records then): SEALED{CLOSE reason}.
+// Play one more cpa1_pc_build() burst to deliver it.
 void   cpa1_pc_close(cpa1_pc_t* p, uint8_t reason);
+
+// ---- the session code, v4.4 (§10.1): the PC does NOT show its code, the user
+// types the 6 digits from the device screen. Spaces and other non-digits are
+// ignored. Compared in constant time.
+#define CPA1_PC_CODE_TRIES 3
+typedef enum {
+    CPA1_CODE_OK = 0,          // correct: say «Код верный. Нажмите „Совпадает“ на устройстве»
+    CPA1_CODE_WRONG,           // wrong, another try (status.code_tries_left)
+    CPA1_CODE_FAILED,          // 3rd wrong in a row: session aborted (ABORT(2), or CLOSE(2)
+                               // after CONFIRMED); play one more burst to deliver it
+    CPA1_CODE_FORMAT,          // not 6 digits: not counted as a try
+    CPA1_CODE_NOT_NOW          // no keys yet / already typed / session over
+} cpa1_code_res_t;
+cpa1_code_res_t cpa1_pc_enter_code(cpa1_pc_t* p, const char* typed);
 
 // ---- one turn of §7.2
 // Upper bound of a PC burst in samples (output buffer size).

@@ -77,7 +77,8 @@ AudioSettingsWidget::AudioSettingsWidget(QWidget *parent)
     connect(m_btnConnect, &QPushButton::clicked, this, [this] {
         AudioLink *link = AudioLink::instance();
         const AudioLink::State s = link->state();
-        if (s == AudioLink::Calling || s == AudioLink::Code || s == AudioLink::Ready) {
+        const bool needCode = s == AudioLink::Code && !link->stats().codeOk;
+        if (!needCode && (s == AudioLink::Calling || s == AudioLink::Code || s == AudioLink::Ready)) {
             link->disconnectLink();
         } else {
             AudioConnectDialog dialog(this);
@@ -86,6 +87,7 @@ AudioSettingsWidget::AudioSettingsWidget(QWidget *parent)
         refreshState();
     });
     connect(AudioLink::instance(), &AudioLink::stateChanged, this, &AudioSettingsWidget::refreshState);
+    connect(AudioLink::instance(), &AudioLink::statsChanged, this, &AudioSettingsWidget::refreshState);
     refreshState();
 }
 
@@ -142,8 +144,10 @@ void AudioSettingsWidget::refreshState()
         m_btnConnect->setText(tr("Disconnect"));
         break;
     case AudioLink::Code:
-        m_state->setText(tr("Waiting for «Совпадает» on the device (code %1).").arg(link->code()));
-        m_btnConnect->setText(tr("Disconnect"));
+        m_state->setText(link->stats().codeOk
+            ? tr("Code correct: waiting for «Совпадает» on the device.")
+            : tr("Type the code from the device screen in the connection window."));
+        m_btnConnect->setText(link->stats().codeOk ? tr("Disconnect") : tr("Enter code…"));
         break;
     case AudioLink::Ready:
         m_state->setText(tr("Connected by sound (code %1).").arg(link->code()));

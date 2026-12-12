@@ -38,7 +38,9 @@ class St(ctypes.Structure):
                 ("tx_prog", ctypes.c_bool), ("tx_done", ctypes.c_uint32), ("tx_total", ctypes.c_uint32),
                 ("bursts_tx", ctypes.c_uint32), ("bursts_rx", ctypes.c_uint32), ("timeouts", ctypes.c_uint32),
                 ("blocks_rx", ctypes.c_uint32), ("blocks_bad", ctypes.c_uint32), ("acks_bad_tag", ctypes.c_uint32),
-                ("foreign", ctypes.c_uint32), ("lost_count", ctypes.c_uint), ("hint_quiet", ctypes.c_bool)]
+                ("foreign", ctypes.c_uint32), ("lost_count", ctypes.c_uint), ("hint_quiet", ctypes.c_bool),
+                ("code_ok", ctypes.c_bool), ("dev_confirmed", ctypes.c_bool), ("code_failed", ctypes.c_bool),
+                ("code_tries_left", ctypes.c_uint8), ("last_burst", ctypes.c_bool)]
 assert ctypes.sizeof(St) == L.pc_status_size(), (ctypes.sizeof(St), L.pc_status_size())
 
 
@@ -64,9 +66,15 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
         if heard:
             s = dev.session
             if s and s.state == "wait_user":
-                user_wait += 1
-                if user_wait >= user_delay:
-                    s.user_answer(s.sas == st.sas.decode() or s.sas == _pc_sas()); user_wait = 0
+                # v4.4: the user types the device code on the PC; once the PC
+                # says «Код верный», presses «Совпадает» on the device
+                if not st.code_ok and s.sas:
+                    assert L.pc_code(str(s.sas).encode()) == 0
+                    L.pc_status(ctypes.byref(st))
+                if st.code_ok:
+                    user_wait += 1
+                    if user_wait >= user_delay:
+                        s.user_answer(True); user_wait = 0
             if s and s.state == "confirmed":
                 for m in s.links_in:
                     for resp in dapp.handle(m): s.send_link(resp)
@@ -107,7 +115,6 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
                 pc_bad_tag=st.acks_bad_tag, dev_bad_tag=dev.stats["acks_bad_tag"], prof_max_pc=max(profs) if profs else 0,
                 dev_prof_max=dev.data_prof, tx_prog=tx_prog, rx_prog=rx_prog)
 
-_pc_sas = lambda: ""
 
 if __name__ == "__main__":
     names = sys.argv[1].split(",") if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else list(scenarios(11))

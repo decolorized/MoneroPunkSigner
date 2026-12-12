@@ -25,3 +25,5 @@ size_t pc_recv(uint8_t* out, size_t cap) { return cpa1_pc_recv(P, out, cap); }
 size_t pc_status_size(void) { return sizeof(cpa1_pc_status_t); }
 void pc_status(cpa1_pc_status_t* st) { cpa1_pc_status(P, st); }
 void pc_close(void) { cpa1_pc_close(P, 0); }
+// v4.4: the user types the code from the device screen
+int pc_code(const char* typed) { return (int)cpa1_pc_enter_code(P, typed); }

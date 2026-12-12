@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: The Feather Wallet Project
 //
 // Диалог «Connect ColdPunk by sound» (audio_link.md §14): выбор микрофона и
-// динамика, «Макс. громкость», «Connect» / «Disconnect», крупный код сессии
-// с текстом «сверьте и нажмите „Совпадает“ на устройстве», уровень входа,
+// динамика, «Макс. громкость», «Connect» / «Disconnect», поле ввода кода с
+// экрана устройства (v4.4, §10.1: свой код ПК не показывает до верного
+// ввода, 3 попытки), затем «Код верный. Нажмите „Совпадает“», уровень входа,
 // профиль, ОСШ, громкость, скорость, прогресс «X KB of Y KB», подсказки.
 //
 // Линк общий (AudioLink::instance()): диалог можно закрыть, сессия
@@ -16,6 +17,7 @@
 
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QProgressBar;
 class QPushButton;
 class QSpinBox;
@@ -51,6 +53,7 @@ private slots:
     void onStateChanged(int state);
     void refresh();
     void onHint(const QString &text);
+    void onCodeEntered();
 
 private:
     void fillDevices();
@@ -65,6 +68,10 @@ private:
     QLabel      *m_bt = nullptr;
     QLabel      *m_code = nullptr;
     QLabel      *m_codeText = nullptr;
+    QLineEdit   *m_codeEdit = nullptr;
+    QPushButton *m_codeBtn = nullptr;
+    QWidget     *m_codeRow = nullptr;
+    QString      m_codeNote;          // последний ответ на ввод кода
     QLabel      *m_status = nullptr;
     QLabel      *m_details = nullptr;
     QLabel      *m_hint = nullptr;

@@ -56,6 +56,9 @@ typedef struct { uint16_t idx; uint8_t len; bool used; uint8_t data[CPA1_DATA_PA
 typedef struct { uint8_t* p; uint32_t n; } msg_t;
 
 typedef enum { SS_WAIT_HELLO_R, SS_WAIT_CONFIRM, SS_CONFIRMED, SS_ABORTED, SS_CLOSED } sstate_t;
+// SS_CONFIRMED = the device's CONFIRMED is open (wire rules: ACK tags, plain
+// records ignored). Protocol 3 may run only when the code was typed too (v4.4).
+#define PC_READY(p) ((p)->ss == SS_CONFIRMED && (p)->code_ok)
 
 struct cpa1_pc {
     cpa1_pc_port_t port;
@@ -100,6 +103,7 @@ struct cpa1_pc {
     float    last_snr;
     uint8_t  hs_cap;
     bool     peer_busy, peer_more, retx, closing;
+    uint8_t  end_out;     // 1: our ABORT/CLOSE is queued, 2: it is built (last burst)
     float    last_snr_da, last_sig;
     uint8_t  last_rx_prof, last_rx_ctrl;
     // ---- session
@@ -110,6 +114,8 @@ struct cpa1_pc {
     bool     keys;
     uint64_t ctr_tx, ctr_rx;
     char     sas[8];
+    bool     code_ok, code_failed;    // v4.4: the code typed on the PC
+    uint8_t  code_bad;                // wrong codes in a row
     uint8_t  dev_max;
     // ---- protocol 3 queues
     msg_t    outq[OUTQ_MAX];          // waiting for CONFIRMED
@@ -487,7 +493,7 @@ static void session_feed(cpa1_pc_t* p, uint8_t t, uint8_t* b, uint32_t n) {
         if (il < 1 || in[0] != IN_CONFIRMED) { close_session(p, 7); return; }
         p->ss = SS_CONFIRMED;
         mw_memzero(p->sk, sizeof p->sk);                // the ephemeral secret is no longer needed
-        flush_outq(p);
+        if (p->code_ok) flush_outq(p);                  // v4.4: else held until the code is typed
         return;
     }
     if (t == REC_SEALED && p->ss == SS_CONFIRMED) {
@@ -829,7 +835,7 @@ void cpa1_pc_destroy(cpa1_pc_t* p) {
 bool cpa1_pc_send(cpa1_pc_t* p, const uint8_t* msg, size_t n) {
     if (p->lost || p->ss == SS_ABORTED || p->ss == SS_CLOSED) return false;
     if (n + 1 + SEALED_LINK_OVERHEAD > CPA1_REC_MAX) return false;
-    if (p->ss == SS_CONFIRMED && p->noutq == 0) {
+    if (PC_READY(p) && p->noutq == 0) {
         if (!seal(p, IN_LINK, msg, n)) return false;
     } else {
         if (p->noutq == OUTQ_MAX) return false;
@@ -859,14 +865,44 @@ size_t cpa1_pc_recv(cpa1_pc_t* p, uint8_t* out, size_t cap) {
     return n;
 }
 
+cpa1_code_res_t cpa1_pc_enter_code(cpa1_pc_t* p, const char* typed) {
+    if (!p->keys || p->code_ok || p->lost || (p->ss != SS_WAIT_CONFIRM && p->ss != SS_CONFIRMED))
+        return CPA1_CODE_NOT_NOW;
+    char d[6];
+    unsigned nd = 0;
+    for (const char* c = typed ? typed : ""; *c; ++c) {
+        if (*c < '0' || *c > '9') continue;           // spaces, dashes: ignored (§7 of ble_client)
+        if (nd == sizeof d) { nd = sizeof d + 1; break; }
+        d[nd++] = *c;
+    }
+    if (nd != sizeof d) { mw_memzero(d, sizeof d); return CPA1_CODE_FORMAT; }
+    uint8_t diff = 0;                                 // constant time
+    for (unsigned i = 0; i < sizeof d; ++i) diff |= (uint8_t)(d[i] ^ p->sas[i]);
+    mw_memzero(d, sizeof d);
+    if (diff == 0) {
+        p->code_ok = true;
+        p->code_bad = 0;
+        if (p->ss == SS_CONFIRMED && p->noutq) flush_outq(p);
+        return CPA1_CODE_OK;
+    }
+    if (++p->code_bad < CPA1_PC_CODE_TRIES) return CPA1_CODE_WRONG;
+    // §10.1: after 3 wrong codes in a row - ABORT(2). Once the device has sent
+    // CONFIRMED it ignores plain records, so the session is closed sealed then.
+    p->code_failed = true;
+    cpa1_pc_close(p, 2);
+    return CPA1_CODE_FAILED;
+}
+
 void cpa1_pc_close(cpa1_pc_t* p, uint8_t reason) {
     if (p->ss == SS_CONFIRMED) {
         seal(p, IN_CLOSE, &reason, 1);
         p->ss = SS_CLOSED;
         p->closing = true;
         p->abort_reason = reason;      // keys stay until the CLOSE burst is built
+        p->end_out = 1;
     } else if (p->ss == SS_WAIT_HELLO_R || p->ss == SS_WAIT_CONFIRM) {
         abort_session(p, reason);      // before CONFIRMED: plain ABORT (§10.2)
+        p->end_out = 1;
     }
 }
 
@@ -879,7 +915,7 @@ size_t cpa1_pc_max_burst(void) {
 
 size_t cpa1_pc_build(cpa1_pc_t* p, int16_t* out, size_t cap) {
     if (p->lost) return 0;
-    if (p->ss == SS_CONFIRMED && p->noutq) flush_outq(p);
+    if (PC_READY(p) && p->noutq) flush_outq(p);
     cpa1_prof_t pr = cpa1_data_prof[p->data_prof];
     const uint8_t* mask = p->tx_mask_id ? p->tx_masks[p->tx_mask_id] : NULL;
     uint16_t bins[CPA1_NDATA];
@@ -913,6 +949,7 @@ size_t cpa1_pc_build(cpa1_pc_t* p, int16_t* out, size_t cap) {
     p->sent_any = true;
     p->bursts_tx++;
     if (p->ss == SS_CLOSED && p->keys) wipe_session(p);   // the CLOSE burst is out
+    if (p->end_out == 1) p->end_out = 2;                  // our ABORT/CLOSE is in this burst
     return got;
 }
 
@@ -973,6 +1010,8 @@ int cpa1_pc_turn_end(cpa1_pc_t* p, const cpa1_rx_t* rx, bool hdr_fail) {
         }
     }
     if (p->ss == SS_ABORTED || p->ss == SS_CLOSED) {
+        // cpa1_pc_close() during this turn: send the ABORT/CLOSE burst first
+        if (p->end_out == 1) return 0;
         p->lost = true; p->lost_reason = CPA1_PC_LOST_SESSION;
         return -1;
     }
@@ -992,7 +1031,7 @@ int cpa1_pc_turn_end(cpa1_pc_t* p, const cpa1_rx_t* rx, bool hdr_fail) {
     if (rx && rx->ok && p->level >= p->max_level && rx->sig_dbfs < -40.0f) p->hint_quiet = true;
     // pacing (§7.2): data waiting -> right away; else poll
     if (!ok || moving) return 0;
-    bool fast = p->peer_busy || p->peer_more || p->outstanding || p->ss != SS_CONFIRMED;
+    bool fast = p->peer_busy || p->peer_more || p->outstanding || !PC_READY(p);
     return (int)(fast ? CPA1_PC_POLL_FAST_MS : CPA1_PC_POLL_SLOW_MS);
 }
 
@@ -1001,14 +1040,15 @@ void cpa1_pc_status(const cpa1_pc_t* p, cpa1_pc_status_t* st) {
     switch (p->ss) {
     case SS_WAIT_HELLO_R: st->state = CPA1_PC_HELLO; break;
     case SS_WAIT_CONFIRM: st->state = CPA1_PC_SAS; break;
-    case SS_CONFIRMED:    st->state = CPA1_PC_READY; break;
+    case SS_CONFIRMED:    st->state = p->code_ok ? CPA1_PC_READY : CPA1_PC_SAS; break;
     case SS_ABORTED:      st->state = CPA1_PC_ABORTED; break;
     default:              st->state = CPA1_PC_CLOSED; break;
     }
     if (p->lost) st->state = CPA1_PC_LOST;
     st->lost_reason = p->lost_reason;
     st->abort_reason = p->abort_reason;
-    if (p->ss == SS_WAIT_CONFIRM || p->ss == SS_CONFIRMED) memcpy(st->sas, p->sas, sizeof st->sas);
+    if (p->code_ok && (p->ss == SS_WAIT_CONFIRM || p->ss == SS_CONFIRMED))
+        memcpy(st->sas, p->sas, sizeof st->sas);      // v4.4: never before a correct entry
     st->link_id = p->link_id;
     st->dev_max_prof = p->dev_max;
     st->prof_tx = p->data_prof; st->ctrl_tx = p->ctrl_prof;
@@ -1028,6 +1068,11 @@ void cpa1_pc_status(const cpa1_pc_t* p, cpa1_pc_status_t* st) {
     st->acks_bad_tag = p->acks_bad_tag; st->foreign = p->foreign;
     st->lost_count = p->lost_count;
     st->hint_quiet = p->hint_quiet;
+    st->code_ok = p->code_ok;
+    st->last_burst = p->end_out == 2;
+    st->dev_confirmed = p->ss == SS_CONFIRMED || (p->ss == SS_CLOSED && p->closing);
+    st->code_failed = p->code_failed;
+    st->code_tries_left = (uint8_t)(p->code_bad >= CPA1_PC_CODE_TRIES ? 0 : CPA1_PC_CODE_TRIES - p->code_bad);
 }
 
 size_t cpa1_pc_debug_unsent(const cpa1_pc_t* p, const uint8_t** data) {

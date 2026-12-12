@@ -1,7 +1,9 @@
 Источник копии (НЕ ПРАВИТЬ файлы в transfer/ и crypto/ здесь)
 =============================================================
 
-Прошивка ColdPunk 0.3.38, скопировано 2026-12-12 без изменений:
+Прошивка ColdPunk 0.3.38, скопировано 2026-12-12 без изменений
+(повторно 2026-12-12 после audio_link.md v4.4: в прошивке поменялись только
+пути #include в cpa1_fec.c и cpa1_link.c):
 
   ColdPunk/src/transfer/cpa1.h        -> transfer/cpa1.h
   ColdPunk/src/transfer/cpa1_fec.c    -> transfer/cpa1_fec.c
@@ -10,7 +12,9 @@
   ColdPunk/src/crypto/x25519.c/.h, aead_chacha.c/.h, sha2.c, hmac_pbkdf2.c,
                      hash.h, memzero.c/.h, random.h            -> crypto/
 
-Спецификация: ColdPunk/tools/docs/audio_link.md (v4.3).
+Спецификация: ColdPunk/tools/docs/audio_link.md (v4.4: код вводится на ПК —
+cpa1_pc_enter_code(), 3 неверных -> ABORT(2), SEALED только после CONFIRMED
+и верного ввода).
 
 Как обновить: скопировать эти файлы из новой прошивки целиком, поменять версию
 выше и прогнать тесты (см. README.md). Свои изменения — только в cpa1_pc.c/.h

@@ -10,7 +10,9 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMediaDevices>
+#include <QRegularExpressionValidator>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSpinBox>
@@ -77,6 +79,31 @@ AudioConnectDialog::AudioConnectDialog(QWidget *parent)
     m_code->setAlignment(Qt::AlignCenter);
     m_code->setTextInteractionFlags(Qt::NoTextInteraction);
     lay->addWidget(m_code);
+    // v4.4: код вводится здесь с экрана устройства
+    m_codeRow = new QWidget(this);
+    auto *codeLay = new QHBoxLayout(m_codeRow);
+    codeLay->setContentsMargins(0, 0, 0, 0);
+    codeLay->addStretch();
+    m_codeEdit = new QLineEdit(m_codeRow);
+    m_codeEdit->setPlaceholderText(QStringLiteral("000 000"));
+    m_codeEdit->setMaxLength(9);
+    m_codeEdit->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("[0-9 \\-]{0,9}")), m_codeEdit));
+    QFont ef = m_codeEdit->font();
+    ef.setPointSize(ef.pointSize() * 2);
+    ef.setStyleHint(QFont::Monospace);
+    m_codeEdit->setFont(ef);
+    m_codeEdit->setAlignment(Qt::AlignCenter);
+    m_codeEdit->setFixedWidth(m_codeEdit->fontMetrics().horizontalAdvance(QStringLiteral("0000000000")));
+    m_codeBtn = new QPushButton(tr("Check"), m_codeRow);
+    codeLay->addWidget(m_codeEdit);
+    codeLay->addWidget(m_codeBtn);
+    codeLay->addStretch();
+    m_codeRow->hide();
+    lay->addWidget(m_codeRow);
+    connect(m_codeEdit, &QLineEdit::returnPressed, this, &AudioConnectDialog::onCodeEntered);
+    connect(m_codeBtn, &QPushButton::clicked, this, &AudioConnectDialog::onCodeEntered);
+
     m_codeText = new QLabel(this);
     m_codeText->setWordWrap(true);
     m_codeText->setAlignment(Qt::AlignCenter);
@@ -200,11 +227,47 @@ void AudioConnectDialog::startConnect()
     onStateChanged(AudioLink::instance()->state());
 }
 
+void AudioConnectDialog::onCodeEntered()
+{
+    AudioLink *link = AudioLink::instance();
+    int left = 0;
+    switch (link->enterCode(m_codeEdit->text(), &left)) {
+    case AudioLink::CodeOk:
+        m_codeNote.clear();
+        m_codeRow->hide();
+        m_codeEdit->clear();
+        break;
+    case AudioLink::CodeWrong:
+        m_codeNote = tr("The code did not match — check the digits (%n attempt(s) left).", nullptr, left);
+        m_codeEdit->selectAll();
+        m_codeEdit->setFocus();
+        break;
+    case AudioLink::CodeFailed:
+        m_codeNote = tr("The code did not match 3 times. Another device may be nearby. "
+                        "Connect again and type the code from your device screen.");
+        m_codeRow->hide();
+        m_codeEdit->clear();
+        break;
+    case AudioLink::CodeFormat:
+        m_codeNote = tr("Type the 6 digits shown on the device screen.");
+        m_codeEdit->setFocus();
+        break;
+    case AudioLink::CodeNotNow:
+        break;
+    }
+    onStateChanged(link->state());
+}
+
 void AudioConnectDialog::onStateChanged(int state)
 {
     AudioLink *link = AudioLink::instance();
     const bool active = state == AudioLink::Calling || state == AudioLink::Code || state == AudioLink::Ready;
-    m_btn->setText(active ? tr("Disconnect") : tr("Connect"));
+    m_btn->setText(state == AudioLink::Ready ? tr("Disconnect") : active ? tr("Cancel") : tr("Connect"));
+    if (state != AudioLink::Code) {
+        m_codeRow->hide();
+        if (state != AudioLink::Lost)
+            m_codeNote.clear();
+    }
     m_in->setEnabled(!active);
     m_out->setEnabled(!active);
     m_maxVol->setEnabled(!active);
@@ -214,12 +277,31 @@ void AudioConnectDialog::onStateChanged(int state)
         m_codeText->clear();
         m_status->setText(tr("Calling the device…"));
         break;
-    case AudioLink::Code:
-        m_code->setText(link->code());
-        m_codeText->setText(tr("Compare the code with the device screen and press "
-                               "«Совпадает» ON THE DEVICE. Nothing to press here."));
-        m_status->setText(tr("Waiting for the confirmation on the device…"));
+    case AudioLink::Code: {
+        // v4.4: свой код не показываем, пока его не ввели верно (§10.1)
+        const AudioLink::Stats s = link->stats();
+        if (!s.codeOk) {
+            m_code->clear();
+            const bool wasHidden = m_codeRow->isHidden();
+            m_codeRow->show();
+            if (wasHidden)
+                m_codeEdit->setFocus();
+            QString text = tr("Type the 6-digit code shown on the device screen.");
+            if (s.devConfirmed)
+                text += QStringLiteral("\n") + tr("«Совпадает» is already pressed on the device: the program "
+                                                  "starts only after the code is typed here.");
+            if (!m_codeNote.isEmpty())
+                text = m_codeNote + QStringLiteral("\n") + text;
+            m_codeText->setText(text);
+            m_status->setText(tr("Waiting for the code…"));
+        } else {
+            m_codeRow->hide();
+            m_code->setText(link->code());
+            m_codeText->setText(tr("The code is correct. Press «Совпадает» ON THE DEVICE."));
+            m_status->setText(tr("Waiting for the confirmation on the device…"));
+        }
         break;
+    }
     case AudioLink::Ready:
         m_code->setText(link->code());
         m_codeText->setText(tr("Code confirmed: the link is encrypted. The code is checked once "
@@ -233,7 +315,7 @@ void AudioConnectDialog::onStateChanged(int state)
         break;
     case AudioLink::Lost:
         m_code->clear();
-        m_codeText->clear();
+        m_codeText->setText(m_codeNote);
         m_status->setText(tr("Connection lost: %1").arg(link->lastError()));
         break;
     default:
@@ -275,6 +357,15 @@ void AudioConnectDialog::refresh()
 {
     AudioLink *link = AudioLink::instance();
     const AudioLink::Stats s = link->stats();
+    // текст про код зависит от «Совпадает» на устройстве (devConfirmed)
+    if (s.state == AudioLink::Code) {
+        static thread_local bool inRefresh = false;
+        if (!inRefresh) {
+            inRefresh = true;
+            onStateChanged(AudioLink::Code);
+            inRefresh = false;
+        }
+    }
     const bool active = s.state == AudioLink::Calling || s.state == AudioLink::Code || s.state == AudioLink::Ready;
     m_level->setValue(active ? qBound(0, int(s.inputDbfs + 60.0f), 60) : 0);
     if (!active) {

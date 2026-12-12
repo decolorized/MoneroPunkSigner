@@ -148,7 +148,7 @@ public:
         cpa1_dev_status(m_dev, &ds);
         g_devState = ds.state;
         if (ds.state == CPA1_S_SAS) {
-            devCode = QString::fromLatin1(ds.sas);
+            { std::lock_guard<std::mutex> lk2(m_mx); m_devCode = QString::fromLatin1(ds.sas); }
             if (++m_sasTurns >= 2) { cpa1_dev_user_answer(m_dev, true); ++g_confirms; }
         }
         std::lock_guard<std::mutex> lk(m_mx);
@@ -162,9 +162,10 @@ public:
         return from;
     }
 
-    QString devCode;
+    QString devCode() const { std::lock_guard<std::mutex> lk(m_mx); return m_devCode; }
 
 private:
+    QString m_devCode;
     void channel(const int16_t *x, size_t n, size_t lead, size_t tail, std::vector<int16_t> &y)
     {
         const float g = std::pow(10.0f, -14.0f / 20.0f), sd = 32768.0f * std::pow(10.0f, -66.0f / 20.0f);
@@ -206,15 +207,30 @@ int main(int argc, char **argv)
     auto sim = std::make_unique<SimBackend>();
     SimBackend *simp = sim.get();
     QString codeShown;
-    QObject::connect(link, &MwAudio::AudioLink::codeReady, [&](const QString &c) { codeShown = c; });
+    bool codeAsked = false;
+    QObject::connect(link, &MwAudio::AudioLink::codeRequested, [&] { codeAsked = true; });
+    QObject::connect(link, &MwAudio::AudioLink::codeAccepted, [&](const QString &c) { codeShown = c; });
     QObject::connect(link, &MwAudio::AudioLink::hint, [](const QString &h) { qInfo() << "hint:" << h; });
     QElapsedTimer clock;
     clock.start();
 
     QString err;
     CHECK(link->connectLink(std::move(sim), 70, QStringLiteral("MoneroPunkSigner"), &err));
+    // v4.4: the user types the code from the device screen; the PC shows nothing before
+    CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && !simp->devCode().isEmpty(); }, 60000));
+    CHECK(codeAsked && link->code().isEmpty() && link->stats().code.isEmpty());
+    {
+        QString bad = simp->devCode();
+        bad[0] = QChar('0' + (bad[0].digitValue() + 3) % 10);
+        int left = -1;
+        CHECK(link->enterCode(bad, &left) == MwAudio::AudioLink::CodeWrong && left == 2);
+        CHECK(link->enterCode(QStringLiteral("12")) == MwAudio::AudioLink::CodeFormat);
+        CHECK(link->code().isEmpty());
+        const QString spaced = simp->devCode().left(3) + ' ' + simp->devCode().mid(3);
+        CHECK(link->enterCode(spaced, &left) == MwAudio::AudioLink::CodeOk);
+    }
     CHECK(waitFor([&] { return link->isReady(); }, 60000));
-    CHECK(!codeShown.isEmpty() && codeShown.remove(' ') == simp->devCode);
+    CHECK(!codeShown.isEmpty() && codeShown.remove(' ') == simp->devCode());
     qInfo("connected in %.1f s, code %s", clock.elapsed() / 1000.0, qPrintable(link->code()));
 
     // Операция 1: INFO через Wallet поверх звука.
@@ -309,6 +325,34 @@ int main(int argc, char **argv)
         CHECK(!w.open(&tr));
         qInfo() << "not connected:" << w.lastError();
     }
+    // v4.4: 3 wrong codes -> ABORT(2), the link is lost with a clear text
+    {
+        auto sim2 = std::make_unique<SimBackend>();
+        SimBackend *s2 = sim2.get();
+        CHECK(link->connectLink(std::move(sim2), 70, QStringLiteral("MoneroPunkSigner"), &err));
+        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && !s2->devCode().isEmpty(); }, 60000));
+        QString bad = s2->devCode();
+        bad[5] = QChar('0' + (bad[5].digitValue() + 1) % 10);
+        CHECK(link->enterCode(bad) == MwAudio::AudioLink::CodeWrong);
+        CHECK(link->enterCode(bad) == MwAudio::AudioLink::CodeWrong);
+        CHECK(link->enterCode(bad) == MwAudio::AudioLink::CodeFailed);
+        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Lost; }, 60000));
+        CHECK(link->lastError().contains(QStringLiteral("3 times")));
+        CHECK(g_devState == CPA1_S_ABORTED || g_devState == CPA1_S_CLOSED);
+        qInfo() << "3 wrong codes:" << link->lastError();
+        link->disconnectLink();
+    }
+    // «Отмена» while the code is asked: the device gets ABORT(2) / CLOSE(2)
+    {
+        auto sim3 = std::make_unique<SimBackend>();
+        SimBackend *s3 = sim3.get();
+        CHECK(link->connectLink(std::move(sim3), 70, QStringLiteral("MoneroPunkSigner"), &err));
+        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && !s3->devCode().isEmpty(); }, 60000));
+        link->disconnectLink();
+        CHECK(g_devState == CPA1_S_ABORTED || g_devState == CPA1_S_CLOSED);
+        CHECK(link->state() == MwAudio::AudioLink::Idle);
+    }
+
     qInfo("%s", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;
 }
