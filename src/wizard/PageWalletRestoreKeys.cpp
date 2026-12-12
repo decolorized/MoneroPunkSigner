@@ -30,6 +30,13 @@
 #include "MwWallet.h"
 #endif
 
+#ifdef FEATHER_HAVE_AUDIO
+#include <QMenu>
+#include "AudioConnectDialog.h"
+#include "AudioTransport.h"
+#include "utils/AudioConfig.h"
+#endif
+
 PageWalletRestoreKeys::PageWalletRestoreKeys(WizardFields *fields, QWidget *parent)
     : QWizardPage(parent)
     , ui(new Ui::PageWalletRestoreKeys)
@@ -94,8 +101,18 @@ PageWalletRestoreKeys::PageWalletRestoreKeys(WizardFields *fields, QWidget *pare
                               "ColdPunk device over USB (confirm on the device)");
     ui->horizontalLayout_2->insertWidget(ui->horizontalLayout_2->indexOf(ui->btn_scanUR) + 1,
                                          m_btnColdPunk);
-#ifdef FEATHER_HAVE_HID
-    connect(m_btnColdPunk, &QPushButton::clicked, this, &PageWalletRestoreKeys::requestFromColdPunk);
+#if defined(FEATHER_HAVE_AUDIO)
+    // Два способа: кабель или звуковой линк (код сверяется при подключении).
+    {
+        m_btnColdPunk->setToolTip("Get the primary address and the private view key from the "
+                                  "ColdPunk device over USB or by sound (confirm on the device)");
+        auto *menu = new QMenu(m_btnColdPunk);
+        menu->addAction("Over USB cable", this, [this] { requestFromColdPunk(false); });
+        menu->addAction("By sound…", this, [this] { requestFromColdPunk(true); });
+        m_btnColdPunk->setMenu(menu);
+    }
+#elif defined(FEATHER_HAVE_HID)
+    connect(m_btnColdPunk, &QPushButton::clicked, this, [this] { requestFromColdPunk(false); });
 #else
     m_btnColdPunk->setEnabled(false);
     m_btnColdPunk->setToolTip("Feather was built without HID support.");
@@ -115,9 +132,18 @@ void PageWalletRestoreKeys::setColdPunkBusy(bool busy) {
     }
 }
 
-void PageWalletRestoreKeys::requestFromColdPunk() {
+void PageWalletRestoreKeys::requestFromColdPunk(bool viaSound) {
+    Q_UNUSED(viaSound);
 #ifdef FEATHER_HAVE_HID
     if (m_hidOp) return;
+
+#ifdef FEATHER_HAVE_AUDIO
+    if (viaSound) {
+        installAudioConfig();
+        if (!MwAudio::AudioConnectDialog::ensureConnected(this))
+            return;
+    }
+#endif
 
     // The device sends exactly what a view-only wallet needs.
     if (ui->combo_walletType->currentIndex() != walletType::ViewOnly)
@@ -197,12 +223,19 @@ void PageWalletRestoreKeys::requestFromColdPunk() {
     });
 
     setColdPunkBusy(true);
-    if (!m_hidOp->start()) {
+    bool started;
+#ifdef FEATHER_HAVE_AUDIO
+    if (viaSound)
+        started = m_hidOp->start([] { return std::make_unique<MwAudio::AudioTransport>(); });
+    else
+#endif
+        started = m_hidOp->start();
+    if (!started) {
         const QString err = m_hidOp->lastError();
         m_hidOp->deleteLater();
         m_hidOp = nullptr;
         setColdPunkBusy(false);
-        Utils::showError(this, "Unable to start the HID exchange",
+        Utils::showError(this, "Unable to start the exchange with ColdPunk",
                          err.isEmpty() ? QStringLiteral("unknown error") : err);
     }
 #endif
@@ -324,4 +357,4 @@ void PageWalletRestoreKeys::onOptionsClicked() {
 
 int PageWalletRestoreKeys::walletType() {
     return ui->combo_walletType->currentIndex();
-}
+}

@@ -154,6 +154,7 @@ inline const char* stateName(State s)
 enum Req : quint8 {
     ReqAddress  = 1,
     ReqViewOnly = 2,
+    ReqPubKeys  = 3,   // адрес + открытые ключи для сверки (audio_link.md §11.3)
 };
 
 // ===========================================================================
@@ -172,6 +173,7 @@ enum Err : quint8 {
     ErrUnknown     = 9,
     ErrBusy        = 10,
     ErrNotAccepted = 11,
+    ErrNotAllowedAudio = 12,   // резерв: действие запрещено по звуку (§11.2)
 };
 
 inline const char* errName(quint8 code)
@@ -188,6 +190,7 @@ inline const char* errName(quint8 code)
         case ErrUnknown:     return "unrecognised file";
         case ErrBusy:        return "busy";
         case ErrNotAccepted: return "not accepted";
+        case ErrNotAllowedAudio: return "not allowed over audio";
         default:             return "error";
     }
 }
@@ -221,6 +224,8 @@ enum Caps : quint8 {
     CapMsc      = 0x04,
     CapAutoKind = 0x08,
     CapReq      = 0x10,
+    CapAudio    = 0x20,   // звуковой линк CPA1 (audio_link.md §15)
+    CapReqPubKeys = 0x40, // REQ 3
 };
 
 // ===========================================================================

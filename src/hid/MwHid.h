@@ -15,6 +15,7 @@
 
 #include <atomic>
 
+#include "ITransport.h"
 #include "MwLink.h"
 
 struct hid_device_;
@@ -22,19 +23,13 @@ typedef struct hid_device_ hid_device;
 
 namespace MwLink {
 
-// Результат приёма. Раньше таймаут и ошибка различались через lastError().
-enum class RecvStatus {
-    Ok,
-    Timeout,
-    Error,       // см. lastError()
-    Cancelled,   // выставлен флаг отмены
-};
+// RecvStatus — в ITransport.h.
 
-class Hid
+class Hid : public ITransport
 {
 public:
     Hid() = default;
-    ~Hid();
+    ~Hid() override;
 
     Hid(const Hid &) = delete;
     Hid &operator=(const Hid &) = delete;
@@ -45,24 +40,24 @@ public:
     // usage_page не сообщает (libusb → 0), берётся первый интерфейс с usage_page == 0.
     // После открытия вычитывает устаревшие report'ы (drain).
     bool open(quint16 vid, quint16 pid);
-    void close();
-    bool isOpen() const { return m_dev != nullptr; }
-    QString describe() const;
+    void close() override;
+    bool isOpen() const override { return m_dev != nullptr; }
+    QString describe() const override;
 
-    bool send(const QByteArray &msg);
+    bool send(const QByteArray &msg) override;
 
     // Принять одно сообщение целиком. Проверяет флаг отмены каждые ~250 мс.
-    RecvStatus recv(QByteArray *out, int timeoutMs);
+    RecvStatus recv(QByteArray *out, int timeoutMs) override;
 
     // Выбросить всё, что уже лежит во входной очереди, и сбросить буфер сборки.
-    void drain();
+    void drain() override;
 
     // Флаг отмены (не владеем указателем). nullptr — отмена отключена.
-    void setCancelFlag(const std::atomic_bool *flag) { m_cancel = flag; }
+    void setCancelFlag(const std::atomic_bool *flag) override { m_cancel = flag; }
 
-    void setVerbose(bool on) { m_verbose = on; }
+    void setVerbose(bool on) override { m_verbose = on; }
     bool isVerbose() const { return m_verbose; }
-    QString lastError() const { return m_lastError; }
+    QString lastError() const override { return m_lastError; }
 
 private:
     bool writeReport(const QByteArray &data63);

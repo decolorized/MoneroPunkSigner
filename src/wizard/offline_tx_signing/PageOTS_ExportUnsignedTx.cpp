@@ -21,9 +21,18 @@
 using MwLink::HidOperation;
 #endif
 
+#ifdef FEATHER_HAVE_AUDIO
+#include "AudioConnectDialog.h"
+#include "AudioLink.h"
+#include "AudioPrefs.h"
+#include "AudioTransport.h"
+#include "utils/AudioConfig.h"
+#endif
+
 static constexpr int kMethodQr   = 0;
 static constexpr int kMethodFile = 1;
 static constexpr int kMethodHid  = 2;
+static constexpr int kMethodAudio = 3;   // «по звуку»: пункт добавляется из кода
 
 static constexpr int kStackQr   = 0;
 static constexpr int kStackFile = 1;
@@ -46,8 +55,18 @@ PageOTS_ExportUnsignedTx::PageOTS_ExportUnsignedTx(QWidget *parent, Wallet *wall
         ui->combo_method->removeItem(kMethodHid);
 #endif
 
+#ifdef FEATHER_HAVE_AUDIO
+    // Тот же сценарий, что по USB, только через звуковой линк ColdPunk.
+    if (ui->combo_method->count() == kMethodAudio)
+        ui->combo_method->addItem("Sound (ColdPunk)");
+    connect(MwAudio::AudioLink::instance(), &MwAudio::AudioLink::statsChanged, this, [this] {
+        if (m_hidBusy && m_viaAudio)
+            showHidNote(m_hidNote);
+    });
+#endif
+
     connect(ui->btn_export, &QPushButton::clicked, this, [this]{
-        if (ui->combo_method->currentIndex() == kMethodHid) {
+        if (ui->combo_method->currentIndex() >= kMethodHid) {
             signOnHid();
         } else {
             exportUnsignedTx();
@@ -63,9 +82,16 @@ void PageOTS_ExportUnsignedTx::onMethodChanged(int index)
     conf()->set(Config::offlineTxSigningMethod, index);
 
     switch (index) {
+        case kMethodAudio:
         case kMethodHid:
             ui->stackedWidget->setCurrentIndex(kStackHid);
-            ui->btn_export->setText("Sign on HID");
+            ui->btn_export->setText(index == kMethodAudio ? "Sign by sound" : "Sign on HID");
+            ui->label_hid_instructions->setText(index == kMethodAudio
+                ? QStringLiteral("Send the file to ColdPunk by sound (Tools → Connect ColdPunk by sound…). "
+                                 "If the sound link is not connected yet, the connection window opens first.\n"
+                                 "Confirm the operation on the device when prompted.")
+                : QStringLiteral("Send the file directly to the HID device.\n"
+                                 "Confirm the operation on the device when prompted."));
             ui->btn_export->setVisible(true);
             break;
         case kMethodFile:
@@ -111,7 +137,31 @@ void PageOTS_ExportUnsignedTx::exportUnsignedTx() {
 
 bool PageOTS_ExportUnsignedTx::isHidMode() const
 {
-    return ui->combo_method->currentIndex() == kMethodHid;
+    const int index = ui->combo_method->currentIndex();
+    return index == kMethodHid || index == kMethodAudio;
+}
+
+bool PageOTS_ExportUnsignedTx::isAudioMode() const
+{
+    return ui->combo_method->currentIndex() == kMethodAudio;
+}
+
+void PageOTS_ExportUnsignedTx::showHidNote(const QString &note)
+{
+    m_hidNote = note;
+    if (!ui->label_hid_status)
+        return;
+    QString text = note;
+#ifdef FEATHER_HAVE_AUDIO
+    if (m_hidBusy && m_viaAudio) {
+        const QString progress = MwAudio::audioProgressText();
+        if (!progress.isEmpty())
+            text += QStringLiteral("\n") + progress;
+    }
+#endif
+    // Логи устройства — простой текст, не rich text.
+    ui->label_hid_status->setTextFormat(Qt::PlainText);
+    ui->label_hid_status->setText(text);
 }
 
 bool PageOTS_ExportUnsignedTx::isComplete() const
@@ -131,11 +181,7 @@ void PageOTS_ExportUnsignedTx::setHidState(bool busy,
     ui->btn_export->setEnabled(!busy);
     ui->combo_method->setEnabled(!busy);
 
-    if (ui->label_hid_status) {
-        // Логи устройства — простой текст, не rich text.
-        ui->label_hid_status->setTextFormat(Qt::PlainText);
-        ui->label_hid_status->setText(note);
-    }
+    showHidNote(note);
 
     emit completeChanged();
     if (auto *w = wizard()) {
@@ -163,13 +209,27 @@ void PageOTS_ExportUnsignedTx::signOnHid()
     const QByteArray blob(utxBin.data(), int(utxBin.size()));
 
     if (quint32(blob.size()) > MwLink::kMaxPayload) {
-        Utils::showError(this, "Transaction too large for HID",
+        Utils::showError(this, "Transaction too large for the device",
             QString("Unsigned transaction is %1 KiB, the limit is %2 KiB.\n"
                     "Use QR codes or file transfer instead.")
                 .arg((blob.size() + 1023) / 1024)
                 .arg(MwLink::kMaxPayload / 1024));
         return;
     }
+
+    m_viaAudio = isAudioMode();
+#ifdef FEATHER_HAVE_AUDIO
+    // По звуку: нужен подключённый линк (код сверяется один раз при
+    // подключении). Если его нет — окно подключения, затем продолжаем.
+    if (m_viaAudio) {
+        installAudioConfig();
+        if (!MwAudio::AudioConnectDialog::ensureConnected(this)) {
+            showHidNote(QStringLiteral("Not connected by sound. Press «%1» to try again.")
+                            .arg(ui->btn_export->text()));
+            return;
+        }
+    }
+#endif
 
     if (m_op) {
         m_op->disconnect(this);
@@ -262,6 +322,9 @@ void PageOTS_ExportUnsignedTx::signOnHid()
                 f.signedTxSize  = size;
                 f.readyToCommit = true;
                 f.hidDeviceName = board.isEmpty() ? QStringLiteral("HID device") : board;
+                if (m_viaAudio)
+                    f.hidDeviceName = (board.isEmpty() ? QStringLiteral("ColdPunk") : board)
+                                      + QStringLiteral(" (sound)");
             }
         }
         signedBin->clear();
@@ -273,26 +336,24 @@ void PageOTS_ExportUnsignedTx::signOnHid()
     m_hidError.clear();
     setHidState(true, QStringLiteral("Starting…"));
 
-    m_op->start();
+#ifdef FEATHER_HAVE_AUDIO
+    if (m_viaAudio)
+        m_op->start([] { return std::make_unique<MwAudio::AudioTransport>(); });
+    else
+#endif
+        m_op->start();
 }
 
 void PageOTS_ExportUnsignedTx::onHidStep(int index, const QString &description)
 {
     Q_UNUSED(index);
-    if (ui->label_hid_status) {
-        ui->label_hid_status->setTextFormat(Qt::PlainText);
-        ui->label_hid_status->setText(description);
-    }
+    showHidNote(description);
 }
 
 void PageOTS_ExportUnsignedTx::onHidLog(quint8 level, const QString &text)
 {
-    if (level == MwLink::LogProgress || level == MwLink::LogInfo) {
-        if (ui->label_hid_status) {
-            ui->label_hid_status->setTextFormat(Qt::PlainText);
-            ui->label_hid_status->setText(text);
-        }
-    }
+    if (level == MwLink::LogProgress || level == MwLink::LogInfo)
+        showHidNote(text);
 }
 
 void PageOTS_ExportUnsignedTx::onHidFinished(bool ok, const QString &error)
@@ -306,8 +367,8 @@ void PageOTS_ExportUnsignedTx::onHidFinished(bool ok, const QString &error)
         m_hidDone  = false;
         m_hidError = error.isEmpty() ? QStringLiteral("unknown error") : error;
         setHidState(false,
-            QStringLiteral("❌ Failed: %1\nPress «Sign on HID» to retry.")
-                .arg(m_hidError));
+            QStringLiteral("❌ Failed: %1\nPress «%2» to retry.")
+                .arg(m_hidError, ui->btn_export->text()));
         return;
     }
 
@@ -328,7 +389,7 @@ void PageOTS_ExportUnsignedTx::onHidFinished(bool ok, const QString &error)
 
 bool PageOTS_ExportUnsignedTx::isComplete() const
 {
-    if (ui->combo_method->currentIndex() == kMethodHid)
+    if (ui->combo_method->currentIndex() >= kMethodHid)
         return false;
     return true;
 }
@@ -343,7 +404,9 @@ void PageOTS_ExportUnsignedTx::signOnHid()
 #endif // FEATHER_HAVE_HID
 
 void PageOTS_ExportUnsignedTx::initializePage() {
-#ifdef FEATHER_HAVE_HID
+#if defined(FEATHER_HAVE_AUDIO)
+    const int maxMethod = kMethodAudio;
+#elif defined(FEATHER_HAVE_HID)
     const int maxMethod = kMethodHid;
 #else
     const int maxMethod = kMethodFile;

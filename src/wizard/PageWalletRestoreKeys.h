@@ -35,10 +35,10 @@ private:
     void onOptionsClicked();
     int walletType();
 
-    // [ColdPunk]: asks the device (HID) for the primary address and the
+    // [ColdPunk]: asks the device (USB or sound) for the primary address and the
     // private view key and fills both fields. The device shows a Yes / No
     // question first; the spend key never leaves it.
-    void requestFromColdPunk();
+    void requestFromColdPunk(bool viaSound = false);   // viaSound: звуковой линк
     void setColdPunkBusy(bool busy);
     QPushButton *m_btnColdPunk = nullptr;
     MwLink::HidOperation *m_hidOp = nullptr;

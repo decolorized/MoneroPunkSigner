@@ -46,7 +46,10 @@ private:
     void setHidState(bool busy,
                      const QString &note = {},
                      bool success = false);
-    bool isHidMode() const;
+    bool isHidMode() const;     // USB или «по звуку»: один и тот же сценарий
+    bool isAudioMode() const;   // способ «по звуку» (звуковой линк ColdPunk)
+    // Статус на странице; при обмене по звуку добавляет строку прогресса.
+    void showHidNote(const QString &note);
 #endif
 
     Ui::PageOTS_Export *ui;
@@ -58,7 +61,9 @@ private:
     bool                  m_hidBusy = false;
     bool                  m_hidDone = false;
     QString               m_hidError;
+    QString               m_hidNote;
+    bool                  m_viaAudio = false;
 #endif
 };
 
-#endif // FEATHER_PAGEOTS_EXPORTUNSIGNEDTX_H
+#endif // FEATHER_PAGEOTS_EXPORTUNSIGNEDTX_H

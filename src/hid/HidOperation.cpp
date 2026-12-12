@@ -71,12 +71,27 @@ void HidOperation::clearSteps()
 
 // ---------------------------------------------------------------------------
 
+bool HidOperation::start(TransportFactory factory)
+{
+    if (!factory)
+        return start();
+    if (m_running.load()) {
+        qWarning() << "[HidOperation] start ignored: already running";
+        return false;
+    }
+    m_future.waitForFinished();
+    m_factory = std::move(factory);
+    return start(0, 0);
+}
+
 bool HidOperation::start(quint16 vid, quint16 pid)
 {
     if (m_running.load()) {
         qWarning() << "[HidOperation] start ignored: already running";
         return false;
     }
+    if (vid != 0)
+        m_factory = nullptr;           // явный HID: сбросить транспорт прошлого запуска
 
     // Предыдущий запуск (если был) уже завершён; дожидаемся хвоста потока.
     m_future.waitForFinished();
@@ -130,6 +145,12 @@ void HidOperation::run()
     bool ok = false;
 
     {
+        // Транспорт объявлен до Wallet: живёт дольше него.
+        std::unique_ptr<ITransport> transport;
+        if (m_factory)
+            transport = m_factory();
+        m_transport = transport.get();
+
         MwLink::Wallet dev;
         dev.setCancelFlag(&m_cancelled);
 
@@ -138,6 +159,7 @@ void HidOperation::run()
                 ? QStringLiteral("Failed to prepare device")
                 : m_lastError;
             dev.close();
+            m_transport = nullptr;
             m_lastError = error;
             m_running.store(false);
             emit finished(false, error);
@@ -198,6 +220,7 @@ void HidOperation::run()
         }
 
         dev.close();
+        m_transport = nullptr;
         ok = !aborted;
     }
 
@@ -216,7 +239,14 @@ void HidOperation::run()
 
 bool HidOperation::prepareDevice(MwLink::Wallet &dev)
 {
-    if (!dev.open(m_vid, m_pid)) {
+    if (m_factory) {
+        if (!m_transport || !dev.open(m_transport)) {
+            m_lastError = dev.lastError().isEmpty()
+                ? QStringLiteral("The device is not connected")
+                : dev.lastError();
+            return false;
+        }
+    } else if (!dev.open(m_vid, m_pid)) {
         m_lastError = dev.lastError().isEmpty()
             ? QStringLiteral("HID device not found")
             : dev.lastError();

@@ -19,6 +19,10 @@ if (WITH_SCANNER)
             MultimediaWidgets)
 endif()
 
+if (WITH_AUDIO_LINK AND NOT WITH_SCANNER)
+    list(APPEND QT_COMPONENTS Multimedia)
+endif()
+
 IF (UNIX AND NOT APPLE)
     list(APPEND QT_COMPONENTS WaylandClient)
 ENDIF()
@@ -43,6 +47,25 @@ if (TARGET feather_hid)
     message(STATUS "Feather: HID support enabled (feather_hid target found)")
 else()
     message(STATUS "Feather: HID support disabled (no feather_hid target)")
+endif()
+
+# ---------------------------------------------------------------------------
+# Звуковой линк CPA1 (ColdPunk по звуку) — второй транспорт рядом с HID
+# ---------------------------------------------------------------------------
+# src/cpa1  — C-ядро (копия модема/крипто из прошивки + роль ПК), без Qt.
+# src/audio — Qt Multimedia, общая сессия AudioLink, AudioTransport (ITransport).
+# Нужен feather_hid: звук использует тот же протокол 3 (MwLink::Wallet).
+set(FEATHER_HAVE_AUDIO OFF)
+if (WITH_AUDIO_LINK AND FEATHER_HAVE_HID)
+    add_subdirectory(cpa1)
+    add_subdirectory(audio)
+    if (TARGET feather_audio)
+        set(FEATHER_HAVE_AUDIO ON)
+        message(STATUS "Feather: sound link enabled (feather_audio target found)")
+    endif()
+endif()
+if (NOT FEATHER_HAVE_AUDIO)
+    message(STATUS "Feather: sound link disabled")
 endif()
 
 # Визард офлайн-подписи имеет смысл, только если есть хоть один способ
@@ -429,6 +452,14 @@ target_link_libraries(feather PRIVATE
 if (FEATHER_HAVE_HID)
     target_link_libraries(feather PRIVATE feather_hid)
     message(STATUS "Feather: linked against feather_hid")
+endif()
+
+# Звуковой линк: FEATHER_HAVE_AUDIO=1 включает пункт меню
+# «Connect ColdPunk by sound…» и способ обмена «по звуку».
+if (FEATHER_HAVE_AUDIO)
+    target_link_libraries(feather PRIVATE feather_audio)
+    target_compile_definitions(feather PRIVATE FEATHER_HAVE_AUDIO=1)
+    message(STATUS "Feather: linked against feather_audio")
 endif()
 
 if(CHECK_UPDATES)

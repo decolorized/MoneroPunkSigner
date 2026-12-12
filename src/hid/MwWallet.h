@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: The Feather Wallet Project
 //
 // Клиент протокола mwlink. Feather — мастер, устройство — слейв.
+// Транспорт — USB HID (open(vid, pid)) или любой ITransport (open(transport):
+// звуковой линк CPA1, src/audio/AudioTransport.h).
 //
 // Все команды синхронные и блокирующие — вызывать ТОЛЬКО из фонового
 // потока (см. HidOperation). Сигналы эмитятся из этого же потока.
@@ -18,6 +20,7 @@
 
 #include <atomic>
 
+#include "ITransport.h"
 #include "MwLink.h"
 #include "MwHid.h"
 
@@ -36,17 +39,21 @@ public:
 
     // Открывает HID-устройство. pid == 0 — перебор kUsbPids.
     bool open(quint16 vid = kUsbVid, quint16 pid = 0);
+    // Работать через другой транспорт (звук: AudioTransport). Не владеем:
+    // объект должен жить, пока Wallet открыт. close() возвращает к HID.
+    bool open(ITransport *transport);
     void close();
-    bool isOpen() const { return m_hid.isOpen(); }
-    QString describe() const { return m_hid.describe(); }
+    bool isOpen() const { return m_tr->isOpen(); }
+    QString describe() const { return m_tr->describe(); }
+    bool isSlowTransport() const { return m_tr->isSlow(); }
 
     QString lastError() const { return m_lastError; }
 
     // Флаг отмены: блокирующие get()/put() прервутся (≈250 мс) и вернут
     // false с lastError() == "Cancelled". nullptr — отключить.
-    void setCancelFlag(const std::atomic_bool *flag) { m_hid.setCancelFlag(flag); }
+    void setCancelFlag(const std::atomic_bool *flag) { m_cancel = flag; m_tr->setCancelFlag(flag); }
 
-    void setVerbose(bool on) { m_verbose = on; m_hid.setVerbose(on); }
+    void setVerbose(bool on) { m_verbose = on; m_tr->setVerbose(on); }
     bool isVerbose() const { return m_verbose; }
 
     bool ping(int *rttMs = nullptr);
@@ -112,7 +119,9 @@ private:
     bool parseInfo(const QByteArray &p, Info *info);
     bool parseStatus(const QByteArray &p, Status *status);
 
-    Hid     m_hid;
+    Hid         m_hid;
+    ITransport *m_tr = &m_hid;           // текущий транспорт: m_hid или внешний
+    const std::atomic_bool *m_cancel = nullptr;
     QString m_lastError;
     bool    m_verbose = false;
     QString m_deviceError;

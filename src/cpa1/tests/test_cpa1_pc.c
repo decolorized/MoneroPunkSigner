@@ -1,0 +1,454 @@
+// Tests of the CPA1 copy in MoneroPunkSigner (src/cpa1):
+//   1. the copied core against the vectors of appendix A (crypto RFC
+//      vectors, CRC, header) - a diverging copy fails here;
+//   2. the PC endpoint (cpa1_pc.c) against appendix A.10: HELLO, REVEAL,
+//      SAS 891803 and SEALED{LINK: PING} byte for byte, with the device
+//      endpoint of the firmware (transfer/cpa1_link.c) on the other side;
+//   3. a whole connection PC (C) <-> device (C, firmware code) through a
+//      channel with gain, noise and delay: quiet start, code, PING, PUT of
+//      20 KB, GET of 30 KB, CLOSE; and the "device not heard" rule (§8.4).
+// The PC against the Python device model runs in sim_pc.py.
+//
+// Build (any OS with a C99 compiler), from src/cpa1:
+//   cc -O2 -I. tests/test_cpa1_pc.c cpa1_pc.c cpa1_os_random.c transfer/cpa1_fec.c
+//      transfer/cpa1_modem.c transfer/cpa1_link.c crypto/*.c -lm -o test_cpa1_pc
+// or ctest after configuring with -DCPA1_BUILD_TESTS=ON.
+//
+// SPDX-License-Identifier: MIT
+#include "cpa1_pc.h"
+#include "crypto/aead_chacha.h"
+#include "crypto/x25519.h"
+#include "crypto/random.h"
+#include "crypto/hash.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_fail, g_checks;
+#define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_MEM(a, b, n) CHECK(memcmp((a), (b), (n)) == 0)
+
+static size_t hx(const char* h, uint8_t* out) {
+    size_t n = 0;
+    while (h[0] && h[1]) {
+        unsigned v;
+        if (h[0] == ' ' || h[0] == '\n') { h++; continue; }
+        sscanf(h, "%2x", &v);
+        out[n++] = (uint8_t)v;
+        h += 2;
+    }
+    return n;
+}
+
+// ------------------------------------------------------------ randomness
+// The device endpoint takes mw_random_bytes(); here a queue of fixed bytes
+// (appendix A.10) and the OS generator after it.
+static uint8_t s_fixed[64];
+static size_t s_fixed_n, s_fixed_pos;
+void mw_random_bytes(void* out, size_t len) {
+    uint8_t* o = (uint8_t*)out;
+    while (len && s_fixed_pos < s_fixed_n) { *o++ = s_fixed[s_fixed_pos++]; len--; }
+    if (len) cpa1_os_random(o, len);
+}
+
+static uint8_t s_pc_fixed[48];
+static size_t s_pc_pos;
+static bool pc_fixed_random(void* out, size_t n) {
+    uint8_t* o = (uint8_t*)out;
+    while (n && s_pc_pos < sizeof s_pc_fixed) { *o++ = s_pc_fixed[s_pc_pos++]; n--; }
+    return n ? cpa1_os_random(o, n) : true;
+}
+
+// ------------------------------------------------------------ protocol 3
+static const uint8_t P3_MAGIC[8] = {0x4D, 0x57, 0x50, 0x4B, 0xC7, 0x3A, 0x5E, 0x91};
+static void put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+static uint32_t get32(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+static size_t p3_build(uint8_t cmd, uint8_t arg, const uint8_t* pl, size_t n, uint8_t* out) {
+    memcpy(out, P3_MAGIC, 8);
+    out[8] = 3; out[9] = cmd; out[10] = arg; out[11] = 0;
+    put32(out + 12, (uint32_t)n);
+    put32(out + 16, cpa1_crc32(out, 16));
+    if (n) memcpy(out + 20, pl, n);
+    put32(out + 20 + n, cpa1_crc32(out, 20 + n));
+    return 24 + n;
+}
+
+static bool p3_parse(const uint8_t* m, size_t len, uint8_t* cmd, uint8_t* arg, const uint8_t** pl, size_t* n) {
+    if (len < 24 || memcmp(m, P3_MAGIC, 8) || m[8] != 3) return false;
+    uint32_t k = get32(m + 12);
+    if (len != 24 + k || get32(m + 16) != cpa1_crc32(m, 16) || get32(m + len - 4) != cpa1_crc32(m, len - 4)) return false;
+    *cmd = m[9]; *arg = m[10]; *pl = m + 20; *n = k;
+    return true;
+}
+
+// A toy device application: PING, INFO, PUT (stores), GET (gives back the
+// "result" outbox), STATUS. Enough to move files both ways.
+static uint8_t* s_inbox; static size_t s_inbox_n;
+static uint8_t* s_outbox; static size_t s_outbox_n;
+static size_t dev_handle(const uint8_t* m, size_t len, uint8_t* out, size_t cap) {
+    uint8_t cmd, arg; const uint8_t* pl; size_t n;
+    if (!p3_parse(m, len, &cmd, &arg, &pl, &n)) return p3_build(0xFF, 1, (const uint8_t*)"bad", 3, out);
+    if (cmd == 0x01) return n + 24 <= cap ? p3_build(0x81, arg, pl, n, out) : 0;
+    if (cmd == 0x02) { uint8_t info[128] = {3, 0x78, 2}; put32(info + 4, 262144); memcpy(info + 12, "0.4.0", 5);
+                       return p3_build(0x82, 0, info, sizeof info, out); }
+    if (cmd == 0x03) { free(s_inbox); s_inbox = (uint8_t*)malloc(n + 1); memcpy(s_inbox, pl, n); s_inbox_n = n;
+                       return p3_build(0x83, arg, NULL, 0, out); }
+    if (cmd == 0x04) { if (!s_outbox_n) return p3_build(0xFF, 4, (const uint8_t*)"empty", 5, out);
+                       return s_outbox_n + 24 <= cap ? p3_build(0x84, arg, s_outbox, s_outbox_n, out) : 0; }
+    if (cmd == 0x05) { uint8_t st[48] = {0}; put32(st + 20 + 4 * 1, (uint32_t)s_outbox_n); st[40] = 2;
+                       return p3_build(0x85, 0, st, sizeof st, out); }
+    return p3_build(0xFF, 1, (const uint8_t*)"bad command", 11, out);
+}
+
+// ------------------------------------------------------------ channel
+static uint32_t s_rng = 777;
+static float frand(void) { s_rng = s_rng * 1664525u + 1013904223u; return (float)((s_rng >> 8) + 1) / 16777217.0f; }
+static float gauss(void) { return sqrtf(-2.0f * logf(frand())) * cosf(6.2831853f * frand()); }
+
+typedef struct { float gain_db; float noise_dbfs; } chan_t;   // noise = RMS of white noise
+
+// y = lead silence + x * gain + noise + tail, returns the length
+static size_t channel(const chan_t* c, const int16_t* x, size_t n, size_t lead, size_t tail, int16_t* y) {
+    float g = powf(10.0f, c->gain_db / 20.0f), sd = 32768.0f * powf(10.0f, c->noise_dbfs / 20.0f);
+    size_t m = lead + n + tail;
+    for (size_t i = 0; i < m; ++i) {
+        float v = (i >= lead && i < lead + n) ? x[i - lead] * g : 0.0f;
+        v += sd * gauss();
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
+        y[i] = (int16_t)lrintf(v);
+    }
+    return m;
+}
+
+// ------------------------------------------------------------ one PC <-> device run
+typedef struct {
+    cpa1_pc_t*  pc;
+    cpa1_dev_t* dev;
+    chan_t      pd, dp;
+    bool        device_on;       // the device screen "Обмен звуком" is open
+    int         user_delay;      // turns until the user presses "Совпадает"
+    int         sas_turns;
+    char        pc_sas[8], dev_sas[8];
+    int16_t*    xa; int16_t* xb; int16_t* xc;
+    size_t      cap;
+    void*       dev_work;
+    uint8_t     (*dev_blk)[CPA1_DATA_PAYLOAD];
+    double      seconds;         // audio time
+    uint32_t    now_ms;
+} run_t;
+
+static void run_init(run_t* r, cpa1_pc_t* pc, chan_t pd, chan_t dp) {
+    memset(r, 0, sizeof *r);
+    r->pc = pc; r->pd = pd; r->dp = dp; r->device_on = true; r->user_delay = 2;
+    cpa1_dev_port_t port = {0};
+    port.handle = dev_handle;
+    r->dev = cpa1_dev_create(&port, 70);
+    r->cap = cpa1_pc_max_burst() + 48000 * 3;
+    r->xa = (int16_t*)malloc(r->cap * 2); r->xb = (int16_t*)malloc(r->cap * 2); r->xc = (int16_t*)malloc(r->cap * 2);
+    r->dev_work = malloc(cpa1_rx_work_size());
+    r->dev_blk = malloc(CPA1_MAX_BLOCKS * CPA1_DATA_PAYLOAD);
+}
+
+static void run_free(run_t* r) {
+    cpa1_dev_destroy(r->dev);
+    free(r->xa); free(r->xb); free(r->xc); free(r->dev_work); free(r->dev_blk);
+}
+
+// One turn. Returns cpa1_pc_turn_end().
+static int run_turn(run_t* r) {
+    size_t n = cpa1_pc_build(r->pc, r->xa, r->cap);
+    if (!n) return -1;
+    r->seconds += n / 48000.0;
+    r->now_ms += (uint32_t)(n / 48);
+    size_t m = channel(&r->pd, r->xa, n, 2000, 3000, r->xb);
+    bool reply = false;
+    if (r->device_on) {
+        size_t pos, next;
+        if (cpa1_find_burst(r->xb, m, 0, 0.25f, &pos, &next)) {
+            static cpa1_rx_t rx;
+            rx.blk_data = r->dev_blk;
+            cpa1_receive(r->xb, m, pos, cpa1_dev_rx_masks(r->dev), r->dev_work, &rx);
+            reply = cpa1_dev_on_burst(r->dev, &rx, r->now_ms);
+        }
+        cpa1_status_t ds;
+        cpa1_dev_status(r->dev, &ds);
+        if (ds.state == CPA1_S_SAS) {
+            memcpy(r->dev_sas, ds.sas, 8);
+            if (++r->sas_turns >= r->user_delay) cpa1_dev_user_answer(r->dev, true);
+        }
+    }
+    const cpa1_rx_t* got = NULL;
+    bool hdr_fail = false;
+    cpa1_scan_t sc;
+    cpa1_pc_scan_begin(&sc);
+    if (reply) {
+        size_t k = cpa1_dev_build(r->dev, r->xa, r->cap);
+        r->seconds += k / 48000.0 + 0.15;
+        r->now_ms += (uint32_t)(k / 48) + 150;
+        size_t c = channel(&r->dp, r->xa, k, 7200, 4000, r->xc);
+        // feed the capture in pieces of 100 ms, as the audio thread does
+        for (size_t have = 4800;; have += 4800) {
+            if (have > c) have = c;
+            cpa1_scan_res_t res = cpa1_pc_scan(r->pc, &sc, r->xc, have, &got);
+            if (res == CPA1_SCAN_BURST) break;
+            if (res == CPA1_SCAN_HDR_FAIL) { got = NULL; hdr_fail = true; break; }
+            if (have == c) { got = NULL; hdr_fail = !cpa1_pc_scan_waiting(&sc); break; }
+        }
+    } else {
+        r->seconds += 1.8; r->now_ms += 1800;
+        size_t c = channel(&r->dp, r->xa, 0, 0, 1800 * 48, r->xc);
+        CHECK(cpa1_pc_scan(r->pc, &sc, r->xc, c, &got) == CPA1_SCAN_MORE);
+        got = NULL;
+    }
+    int w = cpa1_pc_turn_end(r->pc, got, hdr_fail);
+    cpa1_pc_status_t st;
+    cpa1_pc_status(r->pc, &st);
+    if (getenv("CPA1_VERBOSE"))
+        printf("    #%u st=%d A%u/C%u %.0f dBFS -> %s A%u %u blk %u bad SNR %.1f wait %d\n", st.bursts_tx, st.state,
+               st.prof_tx, st.ctrl_tx, st.level_dbfs, got ? "ans" : (reply ? "lost" : "none"),
+               got ? got->data_prof : 0, got ? got->nblk : 0, got ? got->blocks_bad : 0, got ? got->snr_da : 0, w);
+    if (st.sas[0]) memcpy(r->pc_sas, st.sas, 8);
+    if (w > 0) { r->seconds += w / 1000.0; r->now_ms += (uint32_t)w; }
+    return w;
+}
+
+// Waits for one protocol-3 answer (skips LOG). Returns its length in out.
+static size_t run_call(run_t* r, const uint8_t* msg, size_t n, uint8_t* out, size_t cap, int max_turns) {
+    CHECK(cpa1_pc_send(r->pc, msg, n));
+    for (int t = 0; t < max_turns; ++t) {
+        if (run_turn(r) < 0) return 0;
+        size_t k;
+        while ((k = cpa1_pc_peek(r->pc)) != 0) {
+            k = cpa1_pc_recv(r->pc, out, cap);
+            if (k >= 24 && out[9] != 0x90) return k;
+        }
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------ tests
+static void test_core_vectors(void) {
+    printf("core: appendix A and RFC vectors\n");
+    uint8_t h[16], want[64];
+    cpa1_burst_header(h, 0x02, 6, 2, 0, 0x0102, 0x11223344u, 12, 9);
+    hx("a10226000201443322110c090000197b", want);
+    CHECK_MEM(h, want, 16);
+    CHECK(cpa1_crc16((const uint8_t*)"123456789", 9) == 0x29B1);
+    CHECK(cpa1_crc32((const uint8_t*)"123456789", 9) == 0xCBF43926u);
+    // A.11: the ACK tag and the control block
+    uint8_t hdr[16], ack[52], cw[72], cww[72], a_dp[32];
+    hx("a1032600070044332211000c0000ebb3", hdr);
+    hx("020128000b00000000000000f2003c48063c00ffffffffffffffffffffffffff"
+       "fffffffffffffffd00c20000" "5bfbb391abd3ab8c", ack);
+    hx("e24a7d7c27944c6be66bca74bc3539092ab054985aa18d816f3a14a27c63c59c", a_dp);
+    uint8_t m[58], mac[32];
+    memcpy(m, hdr, 14); memcpy(m + 14, ack, 44);
+    mw_hmac_sha256(a_dp, 32, m, 58, mac);
+    CHECK_MEM(mac, ack + 44, 8);
+    cpa1_ctrl_block(ack, cw);
+    hx("6e1881cf6355f4a371fc3bcbd608a4f2de0f53612f5416b91c078869b7eece8a"
+       "4f9958c25ea82d70c732ef2ccbd9d17acb1ee5f753a641208d521079fe7eac99"
+       "be974d65b49fe987", cww);
+    CHECK_MEM(cw, cww, 72);
+    // RFC 7748 6.1
+    uint8_t a[32], pa[32];
+    hx("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", a);
+    mw_x25519_base(pa, a);
+    hx("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", want);
+    CHECK_MEM(pa, want, 32);
+    // A.12: burst lengths
+    CHECK(cpa1_burst_len(6, 2, 1, CPA1_NDATA) == 38400);
+    CHECK(cpa1_burst_len(6, 2, 0, CPA1_NDATA) == 30720);
+    CHECK(fabsf(cpa1_max_level_dbfs(70) + 9.0f) < 0.05f);
+}
+
+static void test_session_vectors(void) {
+    printf("pc: appendix A.10 byte for byte\n");
+    hx("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+       "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", s_pc_fixed);
+    s_pc_pos = 0;
+    s_fixed_n = hx("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+                   "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf", s_fixed);
+    s_fixed_pos = 0;
+    cpa1_pc_port_t port = {0};
+    port.random = pc_fixed_random;
+    cpa1_pc_t* pc = cpa1_pc_create_ex(&port, 70, "mwpc1", 0x11223344u);
+    CHECK(pc != NULL);
+    if (!pc) return;
+    uint8_t want[128];
+    const uint8_t* u;
+    size_t n = cpa1_pc_debug_unsent(pc, &u);
+    size_t wn = hx("012c000000010044332211bef15d06c9bf387202aa8645ea9db196b1cb188e38"
+                   "e7b6f8978ba7868f1f8e7d056d77706331", want);
+    CHECK(n == wn);
+    CHECK_MEM(u, want, wn);
+
+    run_t r;
+    chan_t clean = {-6.0f, -90.0f};
+    run_init(&r, pc, clean, clean);
+    bool reveal_seen = false, ping_seen = false;
+    uint8_t ping[64], out[512];
+    size_t pn = p3_build(0x01, 0x2A, (const uint8_t*)"hi", 2, ping);
+    size_t vn = hx("4d57504bc73a5e9103012a000200000046d154136869f0998828", want);
+    CHECK(pn == vn && !memcmp(ping, want, vn));
+    for (int t = 0; t < 30; ++t) {
+        int w = run_turn(&r);
+        CHECK(w >= 0);
+        if (w < 0) break;
+        cpa1_pc_status_t st;
+        cpa1_pc_status(pc, &st);
+        n = cpa1_pc_debug_unsent(pc, &u);
+        if (!reveal_seen && st.state == CPA1_PC_SAS) {
+            wn = hx("033000000007a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0"
+                    "b2b86d1c7ca0a1a2a3a4a5a6a7a8a9aaabacadaeaf", want);
+            CHECK(n == wn);
+            CHECK_MEM(u, want, wn);
+            CHECK(!strcmp(st.sas, "891803"));
+            reveal_seen = true;
+        }
+        if (st.state == CPA1_PC_READY && !ping_seen) {
+            CHECK(cpa1_pc_send(pc, ping, pn));
+            n = cpa1_pc_debug_unsent(pc, &u);
+            wn = hx("10330000000000000000000000c04af5bb467ba76e22177da49624a57a80491c"
+                    "0a004fe6ab025d22357efd3f0e30291d3f4bd9bb8b9cb615", want);
+            CHECK(n == wn);
+            CHECK_MEM(u, want, wn);
+            ping_seen = true;
+        }
+        if (ping_seen && cpa1_pc_peek(pc)) {
+            size_t k = cpa1_pc_recv(pc, out, sizeof out);
+            uint8_t cmd, arg; const uint8_t* pl; size_t pln;
+            CHECK(p3_parse(out, k, &cmd, &arg, &pl, &pln));
+            CHECK(cmd == 0x81 && arg == 0x2A && pln == 2 && !memcmp(pl, "hi", 2));
+            break;
+        }
+    }
+    CHECK(reveal_seen && ping_seen);
+    CHECK(!strcmp(r.pc_sas, "891803") && !strcmp(r.dev_sas, "891803"));
+    run_free(&r);
+    cpa1_pc_destroy(pc);
+    s_fixed_n = s_fixed_pos = 0;
+}
+
+static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_fast) {
+    printf("pc<->dev: %s\n", label);
+    cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
+    CHECK(pc != NULL);
+    if (!pc) return;
+    run_t r;
+    run_init(&r, pc, pd, dp);
+    uint8_t* buf = (uint8_t*)malloc(300000);
+    uint8_t* out = (uint8_t*)malloc(300000);
+    // connect: PING queues before CONFIRMED and goes out after it
+    uint8_t m[64];
+    size_t n = p3_build(0x01, 7, (const uint8_t*)"ping", 4, m);
+    size_t k = run_call(&r, m, n, out, 300000, 80);
+    CHECK(k == n && out[9] == 0x81);
+    CHECK(r.pc_sas[0] && !strcmp(r.pc_sas, r.dev_sas));
+    double t_conn = r.seconds;
+    // PUT 20 KB
+    uint8_t* file = (uint8_t*)malloc(20000);
+    for (int i = 0; i < 20000; ++i) file[i] = (uint8_t)(i * 7 + (i >> 8));
+    n = p3_build(0x03, 0xFE, file, 20000, buf);
+    k = run_call(&r, buf, n, out, 300000, 200);
+    CHECK(k == 24 && out[9] == 0x83);
+    CHECK(s_inbox_n == 20000 && !memcmp(s_inbox, file, 20000));
+    double t_put = r.seconds - t_conn;
+    // GET 30 KB
+    free(s_outbox);
+    s_outbox_n = 30000; s_outbox = (uint8_t*)malloc(s_outbox_n);
+    for (size_t i = 0; i < s_outbox_n; ++i) s_outbox[i] = (uint8_t)(i * 13 + 5);
+    n = p3_build(0x04, 1, NULL, 0, m);
+    k = run_call(&r, m, n, out, 300000, 200);
+    CHECK(k == 24 + s_outbox_n && out[9] == 0x84 && !memcmp(out + 20, s_outbox, s_outbox_n));
+    double t_get = r.seconds - t_conn - t_put;
+    cpa1_pc_status_t st;
+    cpa1_pc_status(pc, &st);
+    printf("  connect %.0f s, PUT 20 KB %.0f s, GET 30 KB %.0f s; A%u/C%u, rx A%u, %.0f dBFS, "
+           "%u bursts, %u timeouts, %u bad blocks\n", t_conn, t_put, t_get, st.prof_tx, st.ctrl_tx,
+           st.prof_rx, st.level_dbfs, st.bursts_tx, st.timeouts, st.blocks_bad);
+    CHECK(st.state == CPA1_PC_READY && st.acks_bad_tag == 0);
+    if (expect_fast) CHECK(st.prof_tx >= 4);
+    // disconnect: CLOSE reaches the device
+    cpa1_pc_close(pc, 0);
+    size_t bl = cpa1_pc_build(pc, r.xa, r.cap);
+    size_t mm = channel(&r.pd, r.xa, bl, 2000, 3000, r.xb);
+    size_t pos, next;
+    if (cpa1_find_burst(r.xb, mm, 0, 0.25f, &pos, &next)) {
+        static cpa1_rx_t rx;
+        rx.blk_data = r.dev_blk;
+        cpa1_receive(r.xb, mm, pos, cpa1_dev_rx_masks(r.dev), r.dev_work, &rx);
+        cpa1_dev_on_burst(r.dev, &rx, r.now_ms);
+    }
+    cpa1_status_t ds;
+    cpa1_dev_status(r.dev, &ds);
+    CHECK(ds.state == CPA1_S_CLOSED);
+    free(file); free(buf); free(out);
+    run_free(&r);
+    cpa1_pc_destroy(pc);
+}
+
+static void test_not_heard(void) {
+    printf("pc: device screen closed -> gives up (§8.4 step 4)\n");
+    cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "x");
+    run_t r;
+    chan_t c = {-6.0f, -70.0f};
+    run_init(&r, pc, c, c);
+    r.device_on = false;
+    int turns = 0, w = 0;
+    float lv[16];
+    for (; turns < 40 && (w = run_turn(&r)) >= 0; ++turns) {
+        cpa1_pc_status_t st; cpa1_pc_status(pc, &st);
+        if (turns < 16) lv[turns] = st.level_dbfs;
+    }
+    cpa1_pc_status_t st;
+    cpa1_pc_status(pc, &st);
+    CHECK(w < 0 && st.state == CPA1_PC_LOST && st.lost_reason == CPA1_PC_LOST_NOT_HEARD);
+    // -36 -> -30 -> -24 -> -18 -> -12, then the ladder, never above -12 before the code
+    CHECK(fabsf(lv[0] + 30.0f) < 0.01f && fabsf(lv[3] + 12.0f) < 0.01f && fabsf(lv[8] + 12.0f) < 0.01f);
+    CHECK(st.prof_tx == 0 && st.ctrl_tx == 0);
+    printf("  gave up after %d bursts (%.0f s)\n", turns + 1, r.seconds);
+    run_free(&r);
+    cpa1_pc_destroy(pc);
+}
+
+static void test_forged_ack(void) {
+    printf("pc: a tagged ACK before any keys is dropped (§10.6)\n");
+    cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "x");
+    cpa1_pc_status_t st;
+    static cpa1_rx_t rx;
+    memset(&rx, 0, sizeof rx);
+    rx.ok = true; rx.flags = CPA1_F_DEV; rx.ctrl_ok = true; rx.data_prof = 2; rx.ctrl_prof = 1;
+    cpa1_pc_status(pc, &st);
+    rx.link_id = st.link_id;
+    cpa1_burst_header(rx.header, CPA1_F_DEV, 2, 1, 0, 0, st.link_id, 0, 36);
+    memset(rx.ack, 0, sizeof rx.ack);
+    rx.ack[16] = 9;                   // "go A9"
+    rx.ack[39] = (uint8_t)(int8_t)6;  // "+6 dB"
+    memset(rx.ack + 44, 0x5A, 8);     // some tag
+    int16_t* x = (int16_t*)malloc(cpa1_pc_max_burst() * 2);
+    cpa1_pc_build(pc, x, cpa1_pc_max_burst());
+    cpa1_pc_turn_end(pc, &rx, false);
+    cpa1_pc_status(pc, &st);
+    CHECK(st.acks_bad_tag == 1 && st.prof_tx == 2 && st.level_dbfs <= -36.0f + 0.01f);
+    free(x);
+    cpa1_pc_destroy(pc);
+}
+
+int main(void) {
+    if (!cpa1_modem_init()) { printf("modem init failed\n"); return 1; }
+    test_core_vectors();
+    test_session_vectors();
+    test_forged_ack();
+    test_not_heard();
+    chan_t near_q = {-6.0f, -75.0f}, mid = {-20.0f, -62.0f}, far = {-30.0f, -52.0f};
+    test_exchange("near, quiet room", near_q, near_q, true);
+    test_exchange("0.5 m, room", mid, mid, false);
+    test_exchange("1 m, noisy room", far, far, false);
+    printf("%d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

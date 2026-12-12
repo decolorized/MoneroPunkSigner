@@ -51,10 +51,35 @@ Wallet::~Wallet()
 
 // ---------------------------------------------------------------------------
 
+bool Wallet::open(ITransport *transport)
+{
+    m_lastError.clear();
+    m_deviceError.clear();
+    if (m_tr->isOpen())
+        m_tr->close();
+    m_tr = transport ? transport : &m_hid;
+    m_tr->setCancelFlag(m_cancel);
+    m_tr->setVerbose(m_verbose);
+    if (!m_tr->isOpen()) {
+        m_lastError = m_tr->lastError().isEmpty()
+            ? QStringLiteral("%1 is not connected").arg(m_tr->describe())
+            : m_tr->lastError();
+        return false;
+    }
+    m_tr->drain();
+    return true;
+}
+
 bool Wallet::open(quint16 vid, quint16 pid)
 {
     m_lastError.clear();
     m_deviceError.clear();
+    if (m_tr != &m_hid) {
+        m_tr->close();
+        m_tr = &m_hid;
+    }
+    m_hid.setCancelFlag(m_cancel);
+    m_hid.setVerbose(m_verbose);
     QString best;   // самая информативная ошибка
 
     auto tryOpen = [&](quint16 p) {
@@ -84,7 +109,8 @@ bool Wallet::open(quint16 vid, quint16 pid)
 
 void Wallet::close()
 {
-    m_hid.close();
+    m_tr->close();        // AudioTransport: только отцепляется, линк остаётся
+    m_tr = &m_hid;
     m_lastError.clear();
     m_deviceError.clear();
 }
@@ -97,8 +123,10 @@ bool Wallet::call(quint8 cmd, quint8 arg, const QByteArray &payload,
 {
     m_lastError.clear();
 
-    if (!m_hid.isOpen()) {
-        m_lastError = QStringLiteral("HID device is not open");
+    if (!m_tr->isOpen()) {
+        m_lastError = m_tr->lastError().isEmpty()
+            ? QStringLiteral("device is not open")
+            : m_tr->lastError();
         return false;
     }
 
@@ -117,10 +145,10 @@ bool Wallet::call(quint8 cmd, quint8 arg, const QByteArray &payload,
     // но LOG-события (причина отказа и т.п.) терять нельзя.
     flushPending();
 
-    if (!m_hid.send(frame)) {
-        m_lastError = m_hid.lastError();
+    if (!m_tr->send(frame)) {
+        m_lastError = m_tr->lastError();
         if (m_lastError.isEmpty())
-            m_lastError = QStringLiteral("HID write failed");
+            m_lastError = QStringLiteral("write to the device failed");
         return false;
     }
 
@@ -137,7 +165,7 @@ bool Wallet::call(quint8 cmd, quint8 arg, const QByteArray &payload,
     case RecvStatus::Error:
     default:
         if (m_lastError.isEmpty())
-            m_lastError = QStringLiteral("HID read failed");
+            m_lastError = QStringLiteral("read from the device failed");
         return false;
     }
 
@@ -180,9 +208,9 @@ RecvStatus Wallet::recvResponse(QByteArray *out, int timeoutMs)
             break;
 
         QByteArray frame;
-        const RecvStatus st = m_hid.recv(&frame, left);
+        const RecvStatus st = m_tr->recv(&frame, left);
         if (st == RecvStatus::Error) {
-            m_lastError = m_hid.lastError();
+            m_lastError = m_tr->lastError();
             return st;
         }
         if (st != RecvStatus::Ok)
@@ -399,7 +427,7 @@ bool Wallet::get(Kind kind, QByteArray *out, int timeoutMs)
 void Wallet::flushPending()
 {
     QByteArray frame;
-    while (m_hid.recv(&frame, 1) == RecvStatus::Ok) {
+    while (m_tr->recv(&frame, 1) == RecvStatus::Ok) {
         quint8 cmd = 0, arg = 0;
         QByteArray payload;
         if (parseMsg(frame, &cmd, &arg, &payload))
@@ -413,7 +441,7 @@ RecvStatus Wallet::pumpEvents(int ms)
     clock.start();
     while (clock.elapsed() < ms) {
         QByteArray frame;
-        const RecvStatus st = m_hid.recv(&frame, ms - int(clock.elapsed()));
+        const RecvStatus st = m_tr->recv(&frame, ms - int(clock.elapsed()));
         if (st == RecvStatus::Timeout)
             break;
         if (st != RecvStatus::Ok)
@@ -474,7 +502,7 @@ bool Wallet::waitForResult(Kind resultKind, Kind inputKind, QByteArray *out,
             return false;
         case RecvStatus::Error:
             if (m_lastError.isEmpty())
-                m_lastError = m_hid.lastError();
+                m_lastError = m_tr->lastError();
             return false;
         default:
             break;
@@ -531,7 +559,7 @@ bool Wallet::waitForRequest(QByteArray *out, int timeoutMs, int pollMs)
             return false;
         case RecvStatus::Error:
             if (m_lastError.isEmpty())
-                m_lastError = m_hid.lastError();
+                m_lastError = m_tr->lastError();
             return false;
         default:
             break;

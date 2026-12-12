@@ -120,6 +120,7 @@ set(hid_sources
 )
 
 set(hid_headers
+    ITransport.h
     MwLink.h
     MwHid.h
     MwWallet.h
@@ -207,4 +208,4 @@ if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.15")
     message(STATUS "feather_hid: HIDAPI include = ${HIDAPI_INCLUDE_DIRS}")
     message(STATUS "feather_hid: HIDAPI libs    = ${HIDAPI_LIBRARIES}")
     message(STATUS "feather_hid: ZLIB version   = ${ZLIB_VERSION_STRING}")
-endif()
+endif()

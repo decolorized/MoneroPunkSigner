@@ -144,6 +144,11 @@ public:
         ratesSourceCrypto,
         ratesSourceFiat,
         ratesUpdateInterval, // minutes
+
+        // ColdPunk sound link (see src/audio, utils/AudioConfig)
+        audioInputDevice,
+        audioOutputDevice,
+        audioMaxVolume,      // percent, 10..100
     };
 
     enum PrivacyLevel {

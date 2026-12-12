@@ -1,0 +1,172 @@
+// ============================================================================
+// CPA1 - the sound (speaker / microphone) link, PC side.
+//
+// Normative description: ColdPunk tools/docs/audio_link.md (v4.3). This is a
+// C port of the PC role of tools/audio_link/cpa1_proto.py (Endpoint +
+// Session, role "pc") plus the rules the model leaves to the program and
+// that cpa1_courier.py implements: the version check of HELLO_R, the profile
+// cap of HELLO_R, the PC turn loop of §7.2 (poll 1 s / 5 s, T_REPLY, N_LOST,
+// four extra tries at the floor of the handshake ladder, §8.4 step 4) and the
+// search for the answer burst in the capture.
+//
+// Platform independent C (C99): no audio, no threads, no clock. The program
+// (MoneroPunkSigner: src/audio/AudioLink) plays cpa1_pc_build(), records,
+// feeds the capture to cpa1_pc_scan() and calls cpa1_pc_turn_end().
+//
+// The modem, FEC and crypto are the device's own code, copied unchanged from
+// the ColdPunk firmware into transfer/ and crypto/ (see SOURCE.txt).
+//
+// One cpa1_pc_t = one connection (one link_id, one session, one code check).
+// Not thread safe: call everything from one thread.
+//
+// SPDX-License-Identifier: MIT
+// ============================================================================
+#ifndef MW_CPA1_PC_H
+#define MW_CPA1_PC_H
+
+#include "transfer/cpa1.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---------------------------------------------------------------- timing (§7.2, §7.3, §8.4)
+#define CPA1_PC_T_REPLY_MS     1500u   // answer up-chirp must start within this after our burst
+#define CPA1_PC_T_REPLY_SLACK   300u   // + audio buffer jitter of the PC
+#define CPA1_PC_T_BURST_MAX_MS 15000u  // a found answer must be complete within this
+#define CPA1_PC_MUTE_TAIL_MS     50u   // do not listen to ourselves, plus 50 ms
+#define CPA1_PC_POLL_FAST_MS   1000u   // peer MORE / BUSY / request outstanding / no session yet
+#define CPA1_PC_POLL_SLOW_MS   5000u
+#define CPA1_PC_N_LOST           20u
+#define CPA1_PC_N_RETRY_DOWN      2u
+#define CPA1_PC_HS_EXTRA_TRIES    4u
+#define CPA1_PC_NAME_MAX         32u
+#define CPA1_PC_INBOX_MAX        64u   // protocol-3 messages waiting for the program
+
+// Fills `out` with `n` bytes from the OS random generator (cpa1_os_random.c
+// gives one for Windows, macOS, Linux and the BSDs). Returns false on failure.
+typedef bool (*cpa1_random_fn)(void* out, size_t n);
+
+typedef struct {
+    cpa1_random_fn random;     // NULL: cpa1_os_random()
+    void* (*alloc)(size_t n);  // NULL: malloc
+    void  (*free)(void* p);    // NULL: free
+} cpa1_pc_port_t;
+
+bool cpa1_os_random(void* out, size_t n);
+
+typedef enum {
+    CPA1_PC_HELLO = 0,         // HELLO sent, waiting for HELLO_R (device not heard yet)
+    CPA1_PC_SAS,               // REVEAL sent, keys derived: show the code, the user presses on the device
+    CPA1_PC_READY,             // CONFIRMED opened: protocol 3 runs
+    CPA1_PC_ABORTED,           // ABORT sent or received (abort_reason)
+    CPA1_PC_CLOSED,            // cipher / counter failure, CLOSE received or sent
+    CPA1_PC_LOST               // cpa1_pc_turn_end() gave up (lost_reason)
+} cpa1_pc_state_t;
+
+// Why the loop gave up (CPA1_PC_LOST).
+typedef enum {
+    CPA1_PC_LOST_NONE = 0,
+    CPA1_PC_LOST_NOT_HEARD,    // §8.4 step 4: the device never answered
+    CPA1_PC_LOST_NO_PROGRESS,  // N_LOST bursts without a new confirmed block
+    CPA1_PC_LOST_SESSION       // the session ended (state ABORTED / CLOSED before)
+} cpa1_pc_lost_t;
+
+typedef struct {
+    cpa1_pc_state_t state;
+    cpa1_pc_lost_t  lost_reason;
+    uint8_t  abort_reason;     // ABORT / CLOSE code, §10.2
+    char     sas[8];           // "891803" once the keys exist, else ""
+    uint32_t link_id;
+    uint8_t  dev_max_prof;     // from HELLO_R (9 before it)
+    uint8_t  prof_tx, ctrl_tx; // my profiles for the next burst
+    uint8_t  prof_rx, ctrl_rx; // of the last device burst
+    float    level_dbfs;       // my transmit level
+    float    snr_db;           // data-aided SNR of the last device burst
+    float    sig_dbfs;         // its level in my microphone
+    bool     heard_any;        // a device burst of this link was decoded
+    bool     peer_busy, peer_more;
+    bool     transferring;     // bytes in flight in either direction
+    unsigned outstanding;      // protocol-3 requests without an answer yet
+    unsigned inbox;            // messages waiting in cpa1_pc_recv()
+    bool     rx_prog;  uint32_t rx_done, rx_total;   // §9.1, bytes of the file
+    bool     tx_prog;  uint32_t tx_done, tx_total;
+    uint32_t bursts_tx, bursts_rx, timeouts;
+    uint32_t blocks_rx, blocks_bad, acks_bad_tag, foreign;
+    unsigned lost_count;       // turns without progress so far (of N_LOST)
+    bool     hint_quiet;       // §14 p.9: at max volume the device hears us very quietly
+} cpa1_pc_status_t;
+
+typedef struct cpa1_pc cpa1_pc_t;
+
+// A new connection: random link_id, X25519 key and nonce, HELLO queued.
+// `name` = program name shown on the device (ASCII, up to 32 bytes).
+// max_vol_pct = setting "Макс. громкость" 10..100 (70 = -9 dBFS).
+// About 1.3 MB (stream buffers). NULL when out of memory / no randomness.
+cpa1_pc_t* cpa1_pc_create(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name);
+// Same with a given link_id (tests, appendix A.10). 0 = random.
+cpa1_pc_t* cpa1_pc_create_ex(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
+                             uint32_t link_id);
+void       cpa1_pc_destroy(cpa1_pc_t* p);     // wipes keys and buffers
+
+// ---- protocol 3 (§11): whole messages, as over USB
+// Queues one message (header + payload + CRC). Before CONFIRMED it waits in
+// the queue (no SEALED before CONFIRMED, §10.4). False: session ended / too long / no room.
+bool   cpa1_pc_send(cpa1_pc_t* p, const uint8_t* msg, size_t n);
+// Length of the next received message (0 = none).
+size_t cpa1_pc_peek(const cpa1_pc_t* p);
+// Takes the next message; returns its length, 0 = none or cap too small.
+size_t cpa1_pc_recv(cpa1_pc_t* p, uint8_t* out, size_t cap);
+// Ends the session: queues SEALED{CLOSE reason} (only when READY). Play one
+// more cpa1_pc_build() burst to deliver it; the state becomes CLOSED.
+void   cpa1_pc_close(cpa1_pc_t* p, uint8_t reason);
+
+// ---- one turn of §7.2
+// Upper bound of a PC burst in samples (output buffer size).
+size_t cpa1_pc_max_burst(void);
+// My next burst, int16 mono 48 kHz. Returns the samples written (0 = no room
+// or the session ended).
+size_t cpa1_pc_build(cpa1_pc_t* p, int16_t* out, size_t cap);
+
+// Search for the answer in the capture that starts right after my burst
+// (x[0] = first sample after the mute). Call again with the same `scan` and
+// a longer x while it returns CPA1_SCAN_MORE.
+typedef enum {
+    CPA1_SCAN_MORE = 0,        // need more samples (the caller watches T_REPLY / T_BURST_MAX)
+    CPA1_SCAN_BURST,           // *rx holds a device burst (rx->ok may be false: not decodable)
+    CPA1_SCAN_HDR_FAIL         // a burst is there but its header does not decode
+} cpa1_scan_res_t;
+
+typedef struct {
+    size_t search;             // where the chirp search continues
+    bool   found;              // an up-chirp at pos
+    size_t pos;
+    size_t need;               // samples after pos for the whole burst (0 = header not read yet)
+} cpa1_scan_t;
+
+// Masks this receiver proposed to the device (for cpa1_receive()).
+const uint8_t* const* cpa1_pc_rx_masks(const cpa1_pc_t* p);
+
+void            cpa1_pc_scan_begin(cpa1_scan_t* s);
+cpa1_scan_res_t cpa1_pc_scan(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, size_t n,
+                             const cpa1_rx_t** rx);
+// The caller's view of the deadline: true when nothing was found yet (then
+// T_REPLY applies), false once a chirp is being received (T_BURST_MAX).
+static inline bool cpa1_pc_scan_waiting(const cpa1_scan_t* s) { return !s->found; }
+
+// End of a turn. `rx` = the answer (CPA1_SCAN_BURST), or NULL: nothing heard
+// within T_REPLY. `hdr_fail` = a burst was heard but not decoded. Returns the
+// pause before the next burst in ms (0 = right away), or -1 when the link is
+// over (state LOST / ABORTED / CLOSED: see cpa1_pc_status()).
+int    cpa1_pc_turn_end(cpa1_pc_t* p, const cpa1_rx_t* rx, bool hdr_fail);
+
+void   cpa1_pc_status(const cpa1_pc_t* p, cpa1_pc_status_t* st);
+
+// ---- tests only: the bytes written to the outgoing stream and not yet cut
+// into blocks (records HELLO, REVEAL, SEALED...).
+size_t cpa1_pc_debug_unsent(const cpa1_pc_t* p, const uint8_t** data);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

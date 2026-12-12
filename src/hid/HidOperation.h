@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: The Feather Wallet Project
 //
 // HidOperation — сценарий обмена с HID-устройством в фоновом потоке.
+// Транспорт — USB HID (start(vid, pid)) или любой ITransport, например
+// звуковой линк CPA1 (start(factory), см. src/audio/AudioTransport.h).
 //
 // ПРАВИЛА:
 //   • Шаги (addStep) выполняются в ФОНОВОМ потоке. Внутри нельзя трогать
@@ -45,6 +47,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 
 #include "MwLink.h"
 #include "MwWallet.h"
@@ -104,6 +107,12 @@ public:
     // Возвращает false, если операция уже запущена.
     bool start(quint16 vid = kUsbVid, quint16 pid = 0);
 
+    // То же через другой транспорт. Фабрика вызывается в фоновом потоке,
+    // транспорт живёт до конца операции. Звук (общий линк, код уже сверен):
+    //   op->start([]{ return std::make_unique<MwAudio::AudioTransport>(); });
+    using TransportFactory = std::function<std::unique_ptr<ITransport>()>;
+    bool start(TransportFactory factory);
+
     // Прервать операцию: блокирующий put/get завершится за ≈250 мс.
     void cancel();
 
@@ -153,6 +162,8 @@ private:
 
     quint16 m_vid = 0;
     quint16 m_pid = 0;
+    TransportFactory m_factory;
+    ITransport *m_transport = nullptr;   // на время run(), если задана фабрика
     quint32 m_payloadSize = 0;
 
     bool    m_verbose = false;

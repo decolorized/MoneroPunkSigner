@@ -132,6 +132,10 @@ static const QHash<Config::ConfigKey, ConfigDirective> configStrings = {
         {Config::ratesSourceCrypto, {QS("ratesSourceCrypto"), "auto"}},
         {Config::ratesSourceFiat, {QS("ratesSourceFiat"), "auto"}},
         {Config::ratesUpdateInterval, {QS("ratesUpdateInterval"), 5}},
+
+        {Config::audioInputDevice, {QS("audioInputDevice"), ""}},
+        {Config::audioOutputDevice, {QS("audioOutputDevice"), ""}},
+        {Config::audioMaxVolume, {QS("audioMaxVolume"), 70}},
 };
 
 

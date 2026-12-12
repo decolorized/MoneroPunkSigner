@@ -48,6 +48,14 @@
 #include "wizard/offline_tx_signing/OfflineTxSigningWizard.h"
 #endif
 
+#ifdef FEATHER_HAVE_AUDIO
+#include "AudioConnectDialog.h"
+#endif
+#ifdef FEATHER_HAVE_HID
+#include "dialog/ColdPunkVerifyDialog.h"
+#endif
+#include "utils/AudioConfig.h"
+
 #ifdef CHECK_UPDATES
 #include "utils/updater/UpdateDialog.h"
 #endif
@@ -384,6 +392,32 @@ void MainWindow::initMenu() {
     connect(ui->actionPay_to_many,                 &QAction::triggered, this, &MainWindow::payToMany);
     connect(ui->actionAddress_checker,             &QAction::triggered, this, &MainWindow::showAddressChecker);
     connect(ui->actionCreateDesktopEntry,          &QAction::triggered, this, &MainWindow::onCreateDesktopEntry);
+
+#ifdef FEATHER_HAVE_AUDIO
+    // Звуковой линк с ColdPunk: одна сессия на всё приложение, код сверяется
+    // один раз при подключении; дальше HID-операции могут идти через звук.
+    {
+        installAudioConfig();
+        auto *actionAudio = new QAction("Connect ColdPunk by sound…", this);
+        ui->menuTools->insertAction(ui->actionKeyImageSync, actionAudio);
+        connect(actionAudio, &QAction::triggered, this, [this] {
+            MwAudio::AudioConnectDialog dialog(this);
+            dialog.exec();
+        });
+    }
+#endif
+
+#ifdef FEATHER_HAVE_HID
+    // REQ 3: сверить открытый кошелёк с кошельком на ColdPunk (USB или звук).
+    {
+        auto *actionVerify = new QAction("Verify wallet on ColdPunk…", this);
+        ui->menuTools->insertAction(ui->actionKeyImageSync, actionVerify);
+        connect(actionVerify, &QAction::triggered, this, [this] {
+            ColdPunkVerifyDialog dialog(m_wallet, this);
+            dialog.exec();
+        });
+    }
+#endif
 
     if (m_wallet->viewOnly()) {
         ui->actionKeyImageSync->setText("Key image sync");
