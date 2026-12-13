@@ -13,6 +13,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <thread>
 
 namespace MwBle {
 namespace winrt_ble {
@@ -429,6 +430,7 @@ struct LinkState {
     bool connectedSeen = false;
     bool wwr = false;
     int  mtu = 23;
+    unsigned svcChanged = 0;               // событий GattServicesChanged
     GUID svcUuid{}, rxUuid{}, txUuid{}, infoUuid{};
     Link::Callbacks cb;
     Com<IBluetoothLEDevice> device;
@@ -436,8 +438,8 @@ struct LinkState {
     Com<IGattSession> session;
     Com<IGattCharacteristic> rx, tx, info;
     Com<IBufferFactory> buffers;
-    Token connTok{}, valueTok{}, pduTok{};
-    bool hasConnTok = false, hasValueTok = false, hasPduTok = false;
+    Token connTok{}, valueTok{}, pduTok{}, svcTok{};
+    bool hasConnTok = false, hasValueTok = false, hasPduTok = false, hasSvcTok = false;
 };
 
 namespace {
@@ -447,8 +449,8 @@ struct Held {   // объекты одной сессии — освобожда
     Com<IInspectable> service;
     Com<IGattSession> session;
     Com<IGattCharacteristic> rx, tx, info;
-    Token connTok{}, valueTok{}, pduTok{};
-    bool hasConnTok = false, hasValueTok = false, hasPduTok = false;
+    Token connTok{}, valueTok{}, pduTok{}, svcTok{};
+    bool hasConnTok = false, hasValueTok = false, hasPduTok = false, hasSvcTok = false;
 };
 
 Held takeLocked(LinkState &s)
@@ -463,7 +465,8 @@ Held takeLocked(LinkState &s)
     h.connTok = s.connTok; h.hasConnTok = s.hasConnTok;
     h.valueTok = s.valueTok; h.hasValueTok = s.hasValueTok;
     h.pduTok = s.pduTok; h.hasPduTok = s.hasPduTok;
-    s.hasConnTok = s.hasValueTok = s.hasPduTok = false;
+    h.svcTok = s.svcTok; h.hasSvcTok = s.hasSvcTok;
+    s.hasConnTok = s.hasValueTok = s.hasPduTok = s.hasSvcTok = false;
     s.opened = false;
     s.connectedSeen = false;
     s.mtu = 23;
@@ -481,6 +484,8 @@ void teardown(Held &h)
     }
     if (h.device && h.hasConnTok)
         h.device->remove_ConnectionStatusChanged(h.connTok);
+    if (h.device && h.hasSvcTok)
+        h.device->remove_GattServicesChanged(h.svcTok);
     h.rx.reset();
     h.tx.reset();
     h.info.reset();
@@ -492,9 +497,46 @@ void teardown(Held &h)
     h.device.reset();
 }
 
-// Ошибка шага сессии g: закрыть и сообщить closed().
-void failLink(const std::shared_ptr<LinkState> &s, unsigned g, Err e, HRESULT hr)
+// Вызвать обратный вызов, если сессия g ещё текущая.
+template<class F>
+void emitIf(const std::shared_ptr<LinkState> &s, unsigned g, F &&f)
 {
+    std::lock_guard<std::mutex> cl(s->cbMx);
+    {
+        std::lock_guard<std::mutex> lk(s->mx);
+        if (s->dead || s->gen != g)
+            return;
+    }
+    f();
+}
+
+std::string hrHex(HRESULT hr)
+{
+    char b[16];
+    std::snprintf(b, sizeof b, "0x%08lx", (unsigned long)hr);
+    return b;
+}
+
+const char *gattName(int32_t st)
+{
+    switch (st) {
+    case GattSuccess: return "Success";
+    case GattUnreachable: return "Unreachable";
+    case GattProtocolError: return "ProtocolError";
+    case GattAccessDenied: return "AccessDenied";
+    }
+    return "?";
+}
+
+void trace(const std::shared_ptr<LinkState> &s, unsigned g, const std::string &text)
+{
+    emitIf(s, g, [&] { if (s->cb.trace) s->cb.trace(text); });
+}
+
+// Ошибка шага сессии g: закрыть и сообщить closed().
+void failLink(const std::shared_ptr<LinkState> &s, unsigned g, Err e, HRESULT hr, const std::string &why)
+{
+    trace(s, g, "FAILED: " + why + " (hr " + hrHex(hr) + ")");
     Held h;
     {
         std::lock_guard<std::mutex> cl(s->cbMx);
@@ -511,23 +553,21 @@ void failLink(const std::shared_ptr<LinkState> &s, unsigned g, Err e, HRESULT hr
     teardown(h);
 }
 
-// Вызвать обратный вызов, если сессия g ещё текущая.
-template<class F>
-void emitIf(const std::shared_ptr<LinkState> &s, unsigned g, F &&f)
-{
-    std::lock_guard<std::mutex> cl(s->cbMx);
-    {
-        std::lock_guard<std::mutex> lk(s->mx);
-        if (s->dead || s->gen != g)
-            return;
-    }
-    f();
-}
-
 bool current(const std::shared_ptr<LinkState> &s, unsigned g)
 {
     std::lock_guard<std::mutex> lk(s->mx);
     return !s->dead && s->gen == g;
+}
+
+// Повторить шаг через ms (Windows Bluetooth часто отвечает Unreachable на
+// первые запросы; bleak тоже повторяет).
+void later(const std::shared_ptr<LinkState> &s, unsigned g, unsigned ms, std::function<void()> f)
+{
+    std::thread([s, g, ms, f = std::move(f)] {
+        Sleep(ms);
+        if (current(s, g))
+            f();
+    }).detach();
 }
 
 Err gattErr(int32_t status)
@@ -535,10 +575,16 @@ Err gattErr(int32_t status)
     return status == GattAccessDenied ? Err::AccessDenied : status == GattUnreachable ? Err::Unreachable : Err::Gatt;
 }
 
-void stepSubscribe(const std::shared_ptr<LinkState> &s, unsigned g, std::vector<uint8_t> info);
+// Временная ошибка — стоит повторить.
+bool transient(HRESULT hr, int32_t st)
+{
+    return FAILED(hr) || st == GattUnreachable || st == GattProtocolError;
+}
 
-// 4. Прочитать INFO (без кэша), затем подписка.
-void stepReadInfo(const std::shared_ptr<LinkState> &s, unsigned g)
+void stepSubscribe(const std::shared_ptr<LinkState> &s, unsigned g, std::vector<uint8_t> info, int attempt);
+
+// 5. Прочитать INFO (без кэша: значение живое), затем подписка.
+void stepReadInfo(const std::shared_ptr<LinkState> &s, unsigned g, int attempt)
 {
     Com<IGattCharacteristic> info;
     {
@@ -546,34 +592,38 @@ void stepReadInfo(const std::shared_ptr<LinkState> &s, unsigned g)
         if (s->gen != g) return;
         info = s->info;
     }
+    trace(s, g, "reading INFO");
     Com<IAsyncOperation> op;
     HRESULT hr = info->ReadValueWithCacheModeAsync(CacheUncached, op.put());
     if (SUCCEEDED(hr))
-        hr = await(op.get(), IID_AsyncHandler_GattReadResult, [s, g](HRESULT hr, IAsyncOperation *o) {
+        hr = await(op.get(), IID_AsyncHandler_GattReadResult, [s, g, attempt](HRESULT hr, IAsyncOperation *o) {
             if (!current(s, g)) return;
             Com<IGattReadResult> r;
             if (SUCCEEDED(hr))
                 hr = o->GetResults(r.put());
-            if (FAILED(hr) || !r) {
-                failLink(s, g, Err::Unreachable, hr);
-                return;
-            }
             int32_t st = GattUnreachable;
-            r->get_Status(&st);
-            if (st != GattSuccess) {
-                failLink(s, g, gattErr(st), hr);
+            if (SUCCEEDED(hr) && r)
+                r->get_Status(&st);
+            if (FAILED(hr) || !r || st != GattSuccess) {
+                const std::string why = "read INFO: " + std::string(FAILED(hr) ? "error" : gattName(st));
+                if (st != GattAccessDenied && attempt < 3) {
+                    trace(s, g, why + " (hr " + hrHex(hr) + "), retry");
+                    later(s, g, 500, [s, g, attempt] { stepReadInfo(s, g, attempt + 1); });
+                } else {
+                    failLink(s, g, FAILED(hr) ? Err::Unreachable : gattErr(st), hr, why);
+                }
                 return;
             }
             Com<IBuffer> buf;
             r->get_Value(buf.put());
-            stepSubscribe(s, g, bytesOf(buf.get()));
+            stepSubscribe(s, g, bytesOf(buf.get()), 0);
         });
     if (FAILED(hr))
-        failLink(s, g, Err::Gatt, hr);
+        failLink(s, g, Err::Gatt, hr, "read INFO: call");
 }
 
-// 5. Подписаться на уведомления TX (CCCD), затем opened().
-void stepSubscribe(const std::shared_ptr<LinkState> &s, unsigned g, std::vector<uint8_t> info)
+// 6. Подписаться на уведомления TX (CCCD), затем opened().
+void stepSubscribe(const std::shared_ptr<LinkState> &s, unsigned g, std::vector<uint8_t> info, int attempt)
 {
     Com<IGattCharacteristic> tx;
     {
@@ -581,17 +631,24 @@ void stepSubscribe(const std::shared_ptr<LinkState> &s, unsigned g, std::vector<
         if (s->gen != g) return;
         tx = s->tx;
     }
+    trace(s, g, "enabling TX notifications (CCCD)");
     Com<IAsyncOperation> op;
     HRESULT hr = tx->WriteClientCharacteristicConfigurationDescriptorAsync(CccdNotify, op.put());
     if (SUCCEEDED(hr))
         hr = await(op.get(), IID_AsyncHandler_GattCommunicationStatus,
-                   [s, g, info = std::move(info)](HRESULT hr, IAsyncOperation *o) {
+                   [s, g, info, attempt](HRESULT hr, IAsyncOperation *o) {
             if (!current(s, g)) return;
             int32_t st = GattUnreachable;
             if (SUCCEEDED(hr))
                 hr = o->GetResults(&st);
             if (FAILED(hr) || st != GattSuccess) {
-                failLink(s, g, FAILED(hr) ? Err::Unreachable : gattErr(st), hr);
+                const std::string why = "CCCD: " + std::string(FAILED(hr) ? "error" : gattName(st));
+                if (st != GattAccessDenied && attempt < 3) {
+                    trace(s, g, why + " (hr " + hrHex(hr) + "), retry");
+                    later(s, g, 500, [s, g, info, attempt] { stepSubscribe(s, g, info, attempt + 1); });
+                } else {
+                    failLink(s, g, FAILED(hr) ? Err::Unreachable : gattErr(st), hr, why);
+                }
                 return;
             }
             int mtu = 23;
@@ -609,11 +666,53 @@ void stepSubscribe(const std::shared_ptr<LinkState> &s, unsigned g, std::vector<
             emitIf(s, g, [&] { if (s->cb.opened) s->cb.opened(mtu, info); });
         });
     if (FAILED(hr))
-        failLink(s, g, Err::Gatt, hr);
+        failLink(s, g, Err::Gatt, hr, "CCCD: call");
 }
 
-// 3. Характеристики службы (без кэша).
-void stepCharacteristics(const std::shared_ptr<LinkState> &s, unsigned g)
+// Сессия GATT: MTU (MaxPduSize) и удержание соединения.
+void attachSession(const std::shared_ptr<LinkState> &s, unsigned g, const Com<IGattSession> &sess)
+{
+    if (!sess)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(s->mx);
+        if (s->gen != g || s->session) return;
+    }
+    sess->put_MaintainConnection(1);
+    std::weak_ptr<LinkState> ws = s;
+    auto *d = new EventDelegate(IID_Typed_GattSession_Inspectable, [ws, g](IInspectable *sender, IInspectable *) {
+        std::shared_ptr<LinkState> s = ws.lock();
+        if (!s) return;
+        Com<IGattSession> se = Com<IGattSession>::fromRaw(sender, IID_IGattSession);
+        UINT16 pdu = 0;
+        if (!se || FAILED(se->get_MaxPduSize(&pdu)) || pdu < 23)
+            return;
+        bool tell = false;
+        {
+            std::lock_guard<std::mutex> lk(s->mx);
+            if (s->gen != g) return;
+            tell = s->opened && s->mtu != pdu;
+            s->mtu = pdu;
+        }
+        trace(s, g, "MTU " + std::to_string(pdu));
+        if (tell)
+            emitIf(s, g, [&] { if (s->cb.mtuChanged) s->cb.mtuChanged(pdu); });
+    });
+    Token t{};
+    const bool ok = SUCCEEDED(sess->add_MaxPduSizeChanged(d, &t));
+    d->Release();
+    std::lock_guard<std::mutex> lk(s->mx);
+    if (s->gen == g && !s->session) {
+        s->session = sess;
+        s->pduTok = t;
+        s->hasPduTok = ok;
+    } else if (ok) {
+        sess->remove_MaxPduSizeChanged(t);
+    }
+}
+
+// 4. Характеристики службы (кэш Windows; без кэша, если в кэше их нет).
+void stepCharacteristics(const std::shared_ptr<LinkState> &s, unsigned g, int attempt, bool uncached)
 {
     Com<IInspectable> svc;
     {
@@ -623,62 +722,34 @@ void stepCharacteristics(const std::shared_ptr<LinkState> &s, unsigned g)
     }
     Com<IGattDeviceService3> svc3 = svc.as<IGattDeviceService3>(IID_IGattDeviceService3);
     if (!svc3) {
-        failLink(s, g, Err::NoWinRt, E_NOINTERFACE);
+        failLink(s, g, Err::NoWinRt, E_NOINTERFACE, "IGattDeviceService3");
         return;
     }
-    // Сессия GATT: MTU (MaxPduSize) и удержание соединения.
-    Com<IInspectable> sessI;
-    if (SUCCEEDED(svc3->get_Session(sessI.put()))) {
-        Com<IGattSession> sess = sessI.as<IGattSession>(IID_IGattSession);
-        if (sess) {
-            sess->put_MaintainConnection(1);
-            std::weak_ptr<LinkState> ws = s;
-            auto *d = new EventDelegate(IID_Typed_GattSession_Inspectable, [ws, g](IInspectable *sender, IInspectable *) {
-                std::shared_ptr<LinkState> s = ws.lock();
-                if (!s) return;
-                Com<IGattSession> se = Com<IGattSession>::fromRaw(sender, IID_IGattSession);
-                UINT16 pdu = 0;
-                if (!se || FAILED(se->get_MaxPduSize(&pdu)) || pdu < 23)
-                    return;
-                bool tell = false;
-                {
-                    std::lock_guard<std::mutex> lk(s->mx);
-                    if (s->gen != g) return;
-                    tell = s->opened && s->mtu != pdu;
-                    s->mtu = pdu;
-                }
-                if (tell)
-                    emitIf(s, g, [&] { if (s->cb.mtuChanged) s->cb.mtuChanged(pdu); });
-            });
-            Token t{};
-            const bool ok = SUCCEEDED(sess->add_MaxPduSizeChanged(d, &t));
-            d->Release();
-            std::lock_guard<std::mutex> lk(s->mx);
-            if (s->gen == g) {
-                s->session = sess;
-                s->pduTok = t;
-                s->hasPduTok = ok;
-            } else if (ok) {
-                sess->remove_MaxPduSizeChanged(t);
-            }
-        }
+    {
+        Com<IInspectable> sessI;
+        if (SUCCEEDED(svc3->get_Session(sessI.put())))
+            attachSession(s, g, sessI.as<IGattSession>(IID_IGattSession));
     }
+    trace(s, g, std::string("characteristics (") + (uncached ? "uncached" : "cached") + ")");
     Com<IAsyncOperation> op;
-    HRESULT hr = svc3->GetCharacteristicsWithCacheModeAsync(CacheUncached, op.put());
+    HRESULT hr = svc3->GetCharacteristicsWithCacheModeAsync(uncached ? CacheUncached : CacheCached, op.put());
     if (SUCCEEDED(hr))
-        hr = await(op.get(), IID_AsyncHandler_GattCharacteristicsResult, [s, g](HRESULT hr, IAsyncOperation *o) {
+        hr = await(op.get(), IID_AsyncHandler_GattCharacteristicsResult, [s, g, attempt, uncached](HRESULT hr, IAsyncOperation *o) {
             if (!current(s, g)) return;
             Com<IGattCharacteristicsResult> r;
             if (SUCCEEDED(hr))
                 hr = o->GetResults(r.put());
-            if (FAILED(hr) || !r) {
-                failLink(s, g, Err::Unreachable, hr);
-                return;
-            }
             int32_t st = GattUnreachable;
-            r->get_Status(&st);
-            if (st != GattSuccess) {
-                failLink(s, g, gattErr(st), hr);
+            if (SUCCEEDED(hr) && r)
+                r->get_Status(&st);
+            if (FAILED(hr) || !r || st != GattSuccess) {
+                const std::string why = "characteristics: " + std::string(FAILED(hr) ? "error" : gattName(st));
+                if (st != GattAccessDenied && transient(hr, st) && attempt < 5) {
+                    trace(s, g, why + " (hr " + hrHex(hr) + "), retry in 0.5 s");
+                    later(s, g, 500, [s, g, attempt, uncached] { stepCharacteristics(s, g, attempt + 1, uncached); });
+                } else {
+                    failLink(s, g, FAILED(hr) ? Err::Unreachable : gattErr(st), hr, why);
+                }
                 return;
             }
             Com<IVectorView> list;
@@ -705,8 +776,15 @@ void stepCharacteristics(const std::shared_ptr<LinkState> &s, unsigned g)
             uint32_t rxProps = 0, txProps = 0;
             if (rx) rx->get_CharacteristicProperties(&rxProps);
             if (tx) tx->get_CharacteristicProperties(&txProps);
+            trace(s, g, std::to_string(n) + " characteristics: RX " + (rx ? "yes" : "no") + ", TX " + (tx ? "yes" : "no")
+                        + ", INFO " + (info ? "yes" : "no") + ", RX props 0x" + hrHex(rxProps).substr(8)
+                        + ", TX props 0x" + hrHex(txProps).substr(8));
             if (!rx || !tx || !info || !(txProps & PropNotify) || !(rxProps & (PropWrite | PropWriteWithoutResponse))) {
-                failLink(s, g, Err::NoCharacteristics, S_OK);
+                if (!uncached) {
+                    stepCharacteristics(s, g, 0, true);   // кэш Windows устарел
+                    return;
+                }
+                failLink(s, g, Err::NoCharacteristics, S_OK, "CPB1 characteristics missing");
                 return;
             }
             // Уведомления TX: подписка на событие до записи CCCD (ble_link.md §5.2).
@@ -725,7 +803,7 @@ void stepCharacteristics(const std::shared_ptr<LinkState> &s, unsigned g)
             const HRESULT ah = tx->add_ValueChanged(d, &t);
             d->Release();
             if (FAILED(ah)) {
-                failLink(s, g, Err::Gatt, ah);
+                failLink(s, g, Err::Gatt, ah, "add_ValueChanged");
                 return;
             }
             {
@@ -739,44 +817,63 @@ void stepCharacteristics(const std::shared_ptr<LinkState> &s, unsigned g)
                 s->rx = rx; s->tx = tx; s->info = info;
                 s->valueTok = t; s->hasValueTok = true;
             }
-            stepReadInfo(s, g);
+            stepReadInfo(s, g, 0);
         });
     if (FAILED(hr))
-        failLink(s, g, Err::Gatt, hr);
+        failLink(s, g, Err::Gatt, hr, "characteristics: call");
 }
 
-// 2. Служба CPB1 (без кэша — это и есть соединение).
-void stepServices(const std::shared_ptr<LinkState> &s, unsigned g)
+// 3. Служба CPB1. Как bleak: сначала кэш Windows (если служб нет — один раз
+// без кэша), Unreachable/ошибка — до 10 повторов через 1 с; если во время
+// запроса пришло «службы изменились» — запросить ещё раз.
+void stepServices(const std::shared_ptr<LinkState> &s, unsigned g, int attempt, bool uncached)
 {
     Com<IBluetoothLEDevice> dev;
     GUID svcU;
+    unsigned changedBefore;
     {
         std::lock_guard<std::mutex> lk(s->mx);
         if (s->gen != g) return;
         dev = s->device;
         svcU = s->svcUuid;
+        changedBefore = s->svcChanged;
     }
     Com<IBluetoothLEDevice3> dev3 = dev.as<IBluetoothLEDevice3>(IID_IBluetoothLEDevice3);
     if (!dev3) {
-        failLink(s, g, Err::NoWinRt, E_NOINTERFACE);
+        failLink(s, g, Err::NoWinRt, E_NOINTERFACE, "IBluetoothLEDevice3 (Windows 10 1703+ needed)");
         return;
     }
+    trace(s, g, std::string("services (") + (uncached ? "uncached" : "cached") + ", try " + std::to_string(attempt + 1) + ")");
     Com<IAsyncOperation> op;
-    HRESULT hr = dev3->GetGattServicesForUuidWithCacheModeAsync(svcU, CacheUncached, op.put());
+    HRESULT hr = dev3->GetGattServicesForUuidWithCacheModeAsync(svcU, uncached ? CacheUncached : CacheCached, op.put());
     if (SUCCEEDED(hr))
-        hr = await(op.get(), IID_AsyncHandler_GattDeviceServicesResult, [s, g](HRESULT hr, IAsyncOperation *o) {
+        hr = await(op.get(), IID_AsyncHandler_GattDeviceServicesResult,
+                   [s, g, attempt, uncached, changedBefore](HRESULT hr, IAsyncOperation *o) {
             if (!current(s, g)) return;
             Com<IGattDeviceServicesResult> r;
             if (SUCCEEDED(hr))
                 hr = o->GetResults(r.put());
-            if (FAILED(hr) || !r) {
-                failLink(s, g, Err::Unreachable, hr);
+            int32_t st = GattUnreachable;
+            if (SUCCEEDED(hr) && r)
+                r->get_Status(&st);
+            bool changed;
+            {
+                std::lock_guard<std::mutex> lk(s->mx);
+                changed = s->svcChanged != changedBefore;
+            }
+            if (FAILED(hr) || !r || st != GattSuccess) {
+                const std::string why = "services: " + std::string(FAILED(hr) ? "error" : gattName(st));
+                if (st != GattAccessDenied && attempt < 10) {
+                    trace(s, g, why + " (hr " + hrHex(hr) + (changed ? ", services changed" : "") + "), retry in 1 s");
+                    later(s, g, 1000, [s, g, attempt] { stepServices(s, g, attempt + 1, false); });
+                } else {
+                    failLink(s, g, FAILED(hr) ? Err::Unreachable : gattErr(st), hr, why);
+                }
                 return;
             }
-            int32_t st = GattUnreachable;
-            r->get_Status(&st);
-            if (st != GattSuccess) {
-                failLink(s, g, gattErr(st), hr);
+            if (changed && attempt < 10) {
+                trace(s, g, "services changed during the request, asking again");
+                stepServices(s, g, attempt + 1, false);
                 return;
             }
             Com<IVectorView> list;
@@ -786,7 +883,12 @@ void stepServices(const std::shared_ptr<LinkState> &s, unsigned g)
                 list->get_Size(&n);
             Com<IInspectable> svc;
             if (n == 0 || FAILED(list->GetAt(0, svc.put())) || !svc) {
-                failLink(s, g, Err::NoService, S_OK);
+                if (!uncached) {
+                    trace(s, g, "no CPB1 service in the Windows cache, asking the device");
+                    stepServices(s, g, attempt + 1, true);
+                    return;
+                }
+                failLink(s, g, Err::NoService, S_OK, "no CPB1 service");
                 return;
             }
             {
@@ -794,10 +896,53 @@ void stepServices(const std::shared_ptr<LinkState> &s, unsigned g)
                 if (s->gen != g) return;
                 s->service = svc;
             }
-            stepCharacteristics(s, g);
+            trace(s, g, "CPB1 service found");
+            stepCharacteristics(s, g, 0, false);
         });
     if (FAILED(hr))
-        failLink(s, g, Err::Gatt, hr);
+        failLink(s, g, Err::Gatt, hr, "services: call");
+}
+
+// 2. Сессия GATT по BluetoothDeviceId, MaintainConnection = true: так Windows
+// держит соединение (как bleak). Без неё — дальше, сессия возьмётся у службы.
+void stepSession(const std::shared_ptr<LinkState> &s, unsigned g)
+{
+    Com<IBluetoothLEDevice> dev;
+    {
+        std::lock_guard<std::mutex> lk(s->mx);
+        if (s->gen != g) return;
+        dev = s->device;
+    }
+    Com<IBluetoothLEDevice4> dev4 = dev.as<IBluetoothLEDevice4>(IID_IBluetoothLEDevice4);
+    Com<IInspectable> id;
+    HRESULT hr = dev4 ? dev4->get_BluetoothDeviceId(id.put()) : E_NOINTERFACE;
+    Com<IGattSessionStatics> statics;
+    if (SUCCEEDED(hr))
+        statics = factory<IGattSessionStatics>(L"Windows.Devices.Bluetooth.GenericAttributeProfile.GattSession",
+                                               IID_IGattSessionStatics, &hr);
+    Com<IAsyncOperation> op;
+    if (SUCCEEDED(hr) && statics)
+        hr = statics->FromDeviceIdAsync(id.get(), op.put());
+    if (SUCCEEDED(hr))
+        hr = await(op.get(), IID_AsyncHandler_GattSession, [s, g](HRESULT hr, IAsyncOperation *o) {
+            if (!current(s, g)) return;
+            Com<IGattSession> sess;
+            if (SUCCEEDED(hr))
+                hr = o->GetResults(sess.put());
+            if (SUCCEEDED(hr) && sess) {
+                boolean can = 0;
+                sess->get_CanMaintainConnection(&can);
+                attachSession(s, g, sess);
+                trace(s, g, std::string("GATT session, maintain connection: ") + (can ? "yes" : "NOT SUPPORTED"));
+            } else {
+                trace(s, g, "no GATT session (hr " + hrHex(hr) + "), going on");
+            }
+            stepServices(s, g, 0, false);
+        });
+    if (FAILED(hr)) {
+        trace(s, g, "no GATT session (hr " + hrHex(hr) + "), going on");
+        stepServices(s, g, 0, false);
+    }
 }
 
 } // namespace
@@ -831,9 +976,10 @@ void Link::open(uint64_t address, const Uuid &service, const Uuid &rx, const Uui
         s->txUuid = toGuid(tx);
         s->infoUuid = toGuid(info);
         s->wwr = writeWithoutResponse;
+        s->svcChanged = 0;
     }
     if (!ensureRuntime()) {
-        failLink(s, g, Err::NoWinRt, E_NOTIMPL);
+        failLink(s, g, Err::NoWinRt, E_NOTIMPL, "combase.dll");
         return;
     }
     HRESULT hr;
@@ -841,7 +987,7 @@ void Link::open(uint64_t address, const Uuid &service, const Uuid &rx, const Uui
         factory<IBluetoothLEDeviceStatics>(L"Windows.Devices.Bluetooth.BluetoothLEDevice", IID_IBluetoothLEDeviceStatics, &hr);
     Com<IBufferFactory> bufs = factory<IBufferFactory>(L"Windows.Storage.Streams.Buffer", IID_IBufferFactory, &hr);
     if (!statics || !bufs) {
-        failLink(s, g, Err::NoWinRt, hr);
+        failLink(s, g, Err::NoWinRt, hr, "WinRT Bluetooth classes");
         return;
     }
     {
@@ -849,6 +995,7 @@ void Link::open(uint64_t address, const Uuid &service, const Uuid &rx, const Uui
         s->buffers = bufs;
     }
     // 1. Устройство по адресу (из рекламы; без сопряжения — ble_link.md §5.4).
+    trace(s, g, "device object for " + addressToString(address));
     Com<IAsyncOperation> op;
     hr = statics->FromBluetoothAddressAsync(address, op.put());
     if (SUCCEEDED(hr))
@@ -858,11 +1005,11 @@ void Link::open(uint64_t address, const Uuid &service, const Uuid &rx, const Uui
             if (SUCCEEDED(hr))
                 hr = o->GetResults(dev.put());
             if (FAILED(hr)) {
-                failLink(s, g, Err::Unreachable, hr);
+                failLink(s, g, Err::Unreachable, hr, "device object");
                 return;
             }
             if (!dev) {
-                failLink(s, g, Err::NotFound, S_OK);
+                failLink(s, g, Err::NotFound, S_OK, "no device with this address");
                 return;
             }
             std::weak_ptr<LinkState> ws = s;
@@ -880,28 +1027,45 @@ void Link::open(uint64_t address, const Uuid &service, const Uuid &rx, const Uui
                     if (cs == ConnConnected)
                         s->connectedSeen = true;
                     else
-                        lost = s->connectedSeen || s->opened;
+                        lost = s->opened;   // до opened() обрыв ловят повторы шагов
                 }
+                trace(s, g, cs == ConnConnected ? "connected" : "disconnected");
                 if (lost)
-                    failLink(s, g, Err::Lost, S_OK);
+                    failLink(s, g, Err::Lost, S_OK, "connection lost");
             });
             Token t{};
             const bool ok = SUCCEEDED(dev->add_ConnectionStatusChanged(d, &t));
             d->Release();
+            auto *sc = new EventDelegate(IID_Typed_BluetoothLEDevice_Inspectable, [ws, g](IInspectable *, IInspectable *) {
+                std::shared_ptr<LinkState> s = ws.lock();
+                if (!s) return;
+                {
+                    std::lock_guard<std::mutex> lk(s->mx);
+                    if (s->gen != g) return;
+                    ++s->svcChanged;
+                }
+                trace(s, g, "GATT services changed");
+            });
+            Token t2{};
+            const bool ok2 = SUCCEEDED(dev->add_GattServicesChanged(sc, &t2));
+            sc->Release();
             {
                 std::lock_guard<std::mutex> lk(s->mx);
                 if (s->gen != g) {
                     if (ok) dev->remove_ConnectionStatusChanged(t);
+                    if (ok2) dev->remove_GattServicesChanged(t2);
                     return;
                 }
                 s->device = dev;
                 s->connTok = t;
                 s->hasConnTok = ok;
+                s->svcTok = t2;
+                s->hasSvcTok = ok2;
             }
-            stepServices(s, g);
+            stepSession(s, g);
         });
     if (FAILED(hr))
-        failLink(s, g, Err::Unreachable, hr);
+        failLink(s, g, Err::Unreachable, hr, "FromBluetoothAddressAsync");
 }
 
 bool Link::write(const uint8_t *data, size_t len)
@@ -946,13 +1110,13 @@ bool Link::write(const uint8_t *data, size_t len)
             if (SUCCEEDED(hr))
                 hr = o->GetResults(&st);
             if (FAILED(hr) || st != GattSuccess) {
-                failLink(s, g, FAILED(hr) ? Err::Gatt : gattErr(st), hr);
+                failLink(s, g, FAILED(hr) ? Err::Gatt : gattErr(st), hr, "write RX");
                 return;
             }
             emitIf(s, g, [&] { if (s->cb.written) s->cb.written(); });
         });
     if (FAILED(hr)) {
-        failLink(s, g, Err::Gatt, hr);
+        failLink(s, g, Err::Gatt, hr, "write RX: call");
         return false;
     }
     return true;

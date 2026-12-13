@@ -79,6 +79,7 @@ public:
         std::function<void()> written;                  // одна запись завершилась
         std::function<void(int mtu)> mtuChanged;
         std::function<void(Err err, long hr)> closed;   // только обрыв/ошибка, не close()
+        std::function<void(std::string step)> trace;    // необязательно: шаги соединения (журнал)
     };
 
     explicit Link(Callbacks cb);
@@ -86,7 +87,9 @@ public:
     Link(const Link &) = delete;
     Link &operator=(const Link &) = delete;
 
-    // Соединение: службы без кэша, характеристики, чтение INFO, подписка TX.
+    // Соединение как у bleak: устройство по адресу, сессия GATT с удержанием
+    // соединения, службы (кэш Windows, повторы при Unreachable и при
+    // «службы изменились»), характеристики, чтение INFO, подписка TX.
     // Успех — opened(), неудача — closed().
     void open(uint64_t address, const Uuid &service, const Uuid &rx, const Uuid &tx,
               const Uuid &info, bool writeWithoutResponse);

@@ -64,6 +64,8 @@ dev = rc(BT + '.BluetoothLEDevice', 'IBluetoothLEDevice')
 spec = {
     'IID_AsyncOp_BluetoothLEDevice': f'pinterface({AO};{dev})',
     'IID_AsyncHandler_BluetoothLEDevice': f'pinterface({AOH};{dev})',
+    'IID_AsyncOp_GattSession': f'pinterface({AO};{rc(GATT + ".GattSession", "IGattSession")})',
+    'IID_AsyncHandler_GattSession': f'pinterface({AOH};{rc(GATT + ".GattSession", "IGattSession")})',
     'IID_AsyncOp_GattDeviceServicesResult': f'pinterface({AO};{rc(GATT + ".GattDeviceServicesResult", "IGattDeviceServicesResult")})',
     'IID_AsyncHandler_GattDeviceServicesResult': f'pinterface({AOH};{rc(GATT + ".GattDeviceServicesResult", "IGattDeviceServicesResult")})',
     'IID_AsyncOp_GattCharacteristicsResult': f'pinterface({AO};{rc(GATT + ".GattCharacteristicsResult", "IGattCharacteristicsResult")})',

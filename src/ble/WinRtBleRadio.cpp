@@ -4,6 +4,7 @@
 #include "WinRtBleRadio.h"
 
 #include <QMetaObject>
+#include <QtGlobal>
 #include <QPointer>
 
 #include "cpb1_pc.h"
@@ -136,6 +137,8 @@ WinRtBleRadio::WinRtBleRadio(bool writeWithoutResponse, QObject *parent)
             emit closed(errText(e, hr));
         });
     };
+    // Шаги соединения — в журнал программы (видно, где оборвалось).
+    cb.trace = [](std::string step) { qInfo("ColdPunk Bluetooth: %s", step.c_str()); };
     m_link = std::make_unique<wb::Link>(std::move(cb));
 }
 

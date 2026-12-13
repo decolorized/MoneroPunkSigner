@@ -198,6 +198,7 @@ int main(int argc, char **argv)
     cb.notified = [](std::vector<uint8_t> f) { Ev e; e.kind = Ev::Notify; e.data = std::move(f); push(std::move(e)); };
     cb.written = [] { Ev e; e.kind = Ev::Written; push(std::move(e)); };
     cb.mtuChanged = [](int m) { Ev e; e.kind = Ev::Mtu; e.mtu = m; push(std::move(e)); };
+    cb.trace = [](std::string t) { logf("   . %s", t.c_str()); };
     cb.closed = [](Err er, long hr) { Ev e; e.kind = Ev::Closed; e.err = er; e.hr = hr; push(std::move(e)); };
     Link link(cb);
     link.open(addr, svc, rx, tx, info, wwr);
