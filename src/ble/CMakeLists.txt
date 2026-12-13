@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # feather_ble — линк CPB1 по Bluetooth LE с ColdPunk (третий транспорт рядом с
-# USB HID и звуком). ColdPunk tools/docs/ble_link.md v1.3, ble_client.md v1.1.
+# USB HID и звуком). ColdPunk tools/docs/ble_link.md v2.0, ble_client.md v2.0.
 #
 #   BleRadio               — интерфейс радио
 #   WinRtBleRadio + winrt/ — Windows: родной Bluetooth LE через WinRT ABI

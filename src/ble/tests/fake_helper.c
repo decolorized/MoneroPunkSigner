@@ -1,8 +1,8 @@
 // A fake Bluetooth helper for test_ble_link (ble_client.md §5.6 protocol on
 // stdin/stdout) with the DEVICE code of the firmware (src/cpb1/tests/device)
-// instead of a radio. It writes the device's code to the file argv[1] and
-// presses «Совпадает» at once, so the program must hold CONFIRMED until the
-// code is typed (ble_link.md §8.4). argv[2] = "reject": «Не совпадает».
+// instead of a radio (firmware 0.3.40, handshake v2). On every connection
+// it writes the device's NEW code (the one on the device screen) to the file
+// argv[1]; the test types it into the program.
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,9 +12,7 @@
 #include "device/link.h"
 
 static const char* g_sas_file;
-static int g_reject;
 static cpb1_dev_t* g_dev;
-static int g_sas_done;
 
 static void dev_random(void* out, size_t n) {
     static unsigned s = 777;
@@ -55,13 +53,6 @@ static void flush(void) {
         printf("{\"ev\":\"notify\",\"frame\":\""); hexout(f, n); printf("\"}\n");
     }
     cpb1_status_t st; cpb1_dev_status(g_dev, &st);
-    if (st.state == CPB1_S_SAS && !g_sas_done) {
-        g_sas_done = 1;
-        FILE* fp = fopen(g_sas_file, "w"); if (fp) { fputs(st.sas, fp); fclose(fp); }
-        cpb1_dev_user_answer(g_dev, !g_reject);
-        flush();
-        return;
-    }
     if (cpb1_dev_drop_wanted(g_dev) && st.state != CPB1_S_IDLE) {
         cpb1_dev_disconnect(g_dev);
         printf("{\"ev\":\"closed\",\"why\":\"device ended (%u)\"}\n", st.end_reason);
@@ -71,7 +62,6 @@ static void flush(void) {
 
 int main(int argc, char** argv) {
     g_sas_file = argc > 1 ? argv[1] : "sas.txt";
-    g_reject = argc > 2 && strcmp(argv[2], "reject") == 0;
     cpb1_port_t p; memset(&p, 0, sizeof p);
     p.handle = dev_handle; p.random = dev_random;
     g_dev = cpb1_dev_create(&p, CPB1_RX_WINDOW);
@@ -84,9 +74,10 @@ int main(int argc, char** argv) {
         if (strstr(line, "\"op\":\"scan\"")) {
             printf("{\"ev\":\"dev\",\"name\":\"%s\",\"handle\":\"AA:BB:CC:DD:EE:01\",\"rssi\":-55}\n", name);
         } else if (strstr(line, "\"op\":\"open\"")) {
-            g_sas_done = 0;
             cpb1_dev_connect(g_dev, 185, 1000);
             cpb1_dev_subscribe(g_dev, true);
+            cpb1_status_t st; cpb1_dev_status(g_dev, &st);   // the new code on the screen
+            FILE* fp = fopen(g_sas_file, "w"); if (fp) { fputs(st.code, fp); fclose(fp); }
             uint8_t info[64]; size_t k = cpb1_info_value(name, false, info, sizeof info);
             printf("{\"ev\":\"open\",\"mtu\":185,\"info\":\""); hexout(info, k); printf("\"}\n");
         } else if (strstr(line, "\"op\":\"write\"")) {

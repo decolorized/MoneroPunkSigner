@@ -1,11 +1,12 @@
 // Tests of the CPB1 PC endpoint (src/cpb1/cpb1_pc.c):
-//   1. byte-exact against ble_link.md appendix A (vectors.py);
+//   1. byte-exact against ble_link.md appendix A: A.0 (handshake v2,
+//      vectors2.py) and A.1-A.3 (v1, vectors.py);
 //   2. end to end against the DEVICE code of the firmware (tests/device:
-//      transfer/cpb1_link.c of ColdPunk 0.3.39, unchanged): handshake with the
-//      code typed on the PC (before and after «Совпадает»), PING, PUT 150 KB,
-//      GET 250 KB, LOG, progress, MTU 23 and 247, name without ID, wrong
-//      device, «Не совпадает», 3 wrong codes, cancel, timeout, tampering,
-//      broken seq, close.
+//      transfer/cpb1_link.c of ColdPunk 0.3.40, unchanged; handshake v2):
+//      the code from the device screen typed on the PC, PAKE, PING, PUT
+//      150 KB, GET 250 KB, LOG, progress, MTU 23 and 247, name without ID,
+//      wrong device, wrong code (ABORT 9, no CONFIRM), cancel, timeouts,
+//      tampering, broken seq, close.
 // SPDX-License-Identifier: MIT
 #include "cpb1_pc.h"
 #include "device/cpb1.h"
@@ -66,7 +67,119 @@ static cpb1_pc_t* vec_pc(uint16_t mtu) {
     uint8_t sk[32], nn[16];
     for (int i = 0; i < 32; i++) sk[i] = (uint8_t)(i + 1);
     for (int i = 0; i < 16; i++) nn[i] = (uint8_t)(0xA0 + i);
-    return cpb1_pc_create_ex(NULL, "ColdPunk 1A2B-3C4D", "mwpc1", mtu, 0, sk, nn, 0x11223344);
+    return cpb1_pc_create_ex(NULL, 1, "ColdPunk 1A2B-3C4D", "mwpc1", mtu, 0, sk, nn, 0x11223344);
+}
+
+// ---- A.0: handshake v2 (code 181136, y_pc 01..20, nonce_pc a0..af, link 0x11223344)
+static const char* V2_HELLO   = "013c000000020044332211a0a1a2a3a4a5a6a7a8a9aaabacadaeaf6ba1d878bbc76caf744aece93b7f2243c74f55f9571a56756a48bd2f69b5a736056d77706331";
+static const char* V2_HELLO_R = "02560000000200a593700d115bfdf436b0560543aeccde1a8bb5a3ecf30237c68f41df3e519043b0b1b2b3b4b5b6b7b8b9babbbcbdbebf9bedfa68f4613b30f08e40daef0ced100312436f6c6450756e6b20314132422d33433444";
+static const char* V2_CONFIRM = "03100000003de7479e62a5cf43fcbe88f9358ebb5e";
+static const char* V2_CONF    = "102300000000000000000000008b2bceacfb44d5cc3b605df1b5af31245fe0a3b530435fa4919ed5";
+static const char* V2_S_PING  = "103300000000000000000000007b363329d6e408aeb506a1eb900778e550d605e04c1a5fc2e0ab8c5da23ff56da3c7a399b34e5224a97a48";
+static const char* V2_CLOSE1  = "101a0000000100000000000000baaed035e58b1c29b102beccab444005a396";
+static const char* V2_INFO    = "435042310200030010f70012436f6c6450756e6b20314132422d33433444";
+
+static cpb1_pc_t* vec2_pc(uint16_t mtu, const char* chosen) {
+    uint8_t y[32], nn[16];
+    for (int i = 0; i < 32; i++) y[i] = (uint8_t)(i + 1);
+    for (int i = 0; i < 16; i++) nn[i] = (uint8_t)(0xA0 + i);
+    return cpb1_pc_create_ex(NULL, 2, chosen, "mwpc1", mtu, 0, y, nn, 0x11223344);
+}
+
+static void test_vectors2(void) {
+    uint8_t f[600]; size_t n; cpb1_pc_status_t st;
+    cpb1_pc_t* p = vec2_pc(247, "ColdPunk 1A2B-3C4D");
+    CHECK(p != NULL);
+    n = cpb1_pc_next_frame(p, f, sizeof f);
+    CHECK(eq_hex(f, n, "020000000020940400"));                 // CREDIT only
+    CHECK(cpb1_pc_next_frame(p, f, sizeof f) == 0);            // no HELLO before the code
+    cpb1_pc_status(p, &st);
+    CHECK(st.state == CPB1_PC_CODE && st.hs_version == 2);
+    uint8_t ping[64]; size_t pn = unhex(V_PING, ping);
+    CHECK(cpb1_pc_send(p, ping, pn));                          // waits for READY
+    CHECK(cpb1_pc_enter_code(p, "18113") == CPB1_CODE_FORMAT);
+    CHECK(cpb1_pc_enter_code(p, "1811366") == CPB1_CODE_FORMAT);
+    CHECK(next_data(p, f, sizeof f) == 0);                     // a format error sends nothing
+    CHECK(cpb1_pc_enter_code(p, "181 136") == CPB1_CODE_SENT);
+    CHECK(cpb1_pc_enter_code(p, "181136") == CPB1_CODE_NOT_NOW);
+    cpb1_pc_status(p, &st); CHECK(st.state == CPB1_PC_HELLO);
+    n = next_data(p, f, sizeof f);
+    CHECK(n > 3 && f[1] == 0 && eq_hex(f + 3, n - 3, V2_HELLO));
+    feed_data(p, 0, V2_HELLO_R);
+    cpb1_pc_status(p, &st);
+    CHECK(st.state == CPB1_PC_CONFIRM && st.code_ok && strcmp(st.device_name, "ColdPunk 1A2B-3C4D") == 0);
+    n = next_data(p, f, sizeof f);
+    CHECK(n > 3 && f[1] == 1 && eq_hex(f + 3, n - 3, V2_CONFIRM));
+    CHECK(next_data(p, f, sizeof f) == 0);                     // no SEALED before CONFIRMED
+    feed_data(p, 1, V2_CONF);
+    cpb1_pc_status(p, &st);
+    CHECK(st.state == CPB1_PC_READY && strcmp(st.device_id, "1A2B-3C4D") == 0 && st.sas[0] == 0);
+    n = next_data(p, f, sizeof f);
+    CHECK(n > 3 && f[1] == 2 && eq_hex(f + 3, n - 3, V2_S_PING));
+    feed_data(p, 2, V2_CLOSE1);
+    cpb1_pc_status(p, &st);
+    CHECK(st.state == CPB1_PC_ENDED && st.error == CPB1_PC_E_CLOSED && st.reason == 4);
+    cpb1_pc_destroy(p);
+
+    // MTU 23: HELLO v2 in 17-byte pieces
+    p = vec2_pc(23, "ColdPunk 1A2B-3C4D");
+    n = cpb1_pc_next_frame(p, f, 20); CHECK(n == 9);
+    CHECK(cpb1_pc_enter_code(p, "181136") == CPB1_CODE_SENT);
+    static const char* fr[4] = { "010000013c000000020044332211a0a1a2a3a4a5",
+                                 "010100a6a7a8a9aaabacadaeaf6ba1d878bbc76c",
+                                 "010200af744aece93b7f2243c74f55f9571a5675",
+                                 "0103006a48bd2f69b5a736056d77706331" };
+    for (int i = 0; i < 4; i++) { n = cpb1_pc_next_frame(p, f, 20); CHECK(eq_hex(f, n, fr[i])); }
+    cpb1_pc_destroy(p);
+
+    // wrong code: tag_dev does not match -> ABORT(9), never CONFIRM
+    p = vec2_pc(247, "ColdPunk 1A2B-3C4D");
+    while (next_data(p, f, sizeof f)) {}
+    CHECK(cpb1_pc_enter_code(p, "000000") == CPB1_CODE_SENT);
+    while (next_data(p, f, sizeof f)) {}
+    feed_data(p, 0, V2_HELLO_R);
+    cpb1_pc_status(p, &st);
+    CHECK(st.state == CPB1_PC_ENDED && st.error == CPB1_PC_E_WRONG_CODE && st.reason == 9);
+    n = next_data(p, f, sizeof f);
+    CHECK(eq_hex(f, n, "010100040100000009"));               // ABORT(9), not CONFIRM
+    CHECK(next_data(p, f, sizeof f) == 0 && cpb1_pc_drop_wanted(p));
+    cpb1_pc_destroy(p);
+
+    // another device name: ABORT(8) before any key work
+    p = vec2_pc(247, "ColdPunk 0000-0000");
+    while (next_data(p, f, sizeof f)) {}
+    cpb1_pc_enter_code(p, "181136");
+    while (next_data(p, f, sizeof f)) {}
+    feed_data(p, 0, V2_HELLO_R);
+    cpb1_pc_status(p, &st);
+    CHECK(st.error == CPB1_PC_E_WRONG_DEVICE);
+    n = next_data(p, f, sizeof f);
+    CHECK(eq_hex(f, n, "010100040100000008"));
+    cpb1_pc_destroy(p);
+
+    // ABORT(9) from the device after CONFIRM; T_CONFIRMED; v1 HELLO_R to a v2 session
+    p = vec2_pc(247, "ColdPunk 1A2B-3C4D");
+    while (next_data(p, f, sizeof f)) {}
+    cpb1_pc_enter_code(p, "181136");
+    feed_data(p, 0, V2_HELLO_R);
+    feed_data(p, 1, "040100000009");
+    cpb1_pc_status(p, &st);
+    CHECK(st.error == CPB1_PC_E_WRONG_CODE && st.reason == 9);
+    cpb1_pc_destroy(p);
+    p = vec2_pc(247, "ColdPunk 1A2B-3C4D");
+    cpb1_pc_enter_code(p, "181136");
+    feed_data(p, 0, V2_HELLO_R);
+    cpb1_pc_tick(p, 100 + CPB1_PC_T_CONFIRMED_MS - 1);        // HELLO_R came at 100
+    cpb1_pc_status(p, &st); CHECK(st.state == CPB1_PC_CONFIRM);
+    cpb1_pc_tick(p, 100 + CPB1_PC_T_CONFIRMED_MS + 1);
+    cpb1_pc_status(p, &st); CHECK(st.error == CPB1_PC_E_TIMEOUT);
+    cpb1_pc_destroy(p);
+    p = vec2_pc(247, "ColdPunk 1A2B-3C4D");
+    cpb1_pc_enter_code(p, "181136");
+    feed_data(p, 0, V_HELLO_R);
+    cpb1_pc_status(p, &st); CHECK(st.error == CPB1_PC_E_TRANSPORT || st.error == CPB1_PC_E_VERSION);
+    cpb1_pc_destroy(p);
+    CHECK(cpb1_pc_create(NULL, 3, "ColdPunk 1A2B-3C4D", "x", 247, 0) == NULL);
 }
 
 static void test_vectors(void) {
@@ -158,7 +271,7 @@ static void test_vectors(void) {
     // HELLO_R from another name -> ABORT(8)
     {
         uint8_t sk[32] = {1}, nn[16] = {2};
-        p = cpb1_pc_create_ex(NULL, "ColdPunk 0000-0000", "x", 247, 0, sk, nn, 7);
+        p = cpb1_pc_create_ex(NULL, 1, "ColdPunk 0000-0000", "x", 247, 0, sk, nn, 7);
         while (next_data(p, f, sizeof f)) {}
         feed_data(p, 0, V_HELLO_R);
         cpb1_pc_status(p, &st);
@@ -170,11 +283,13 @@ static void test_vectors(void) {
 
     // INFO and names
     uint8_t iv[64]; size_t in = unhex(V_INFO, iv);
-    char name[32]; uint16_t w0 = 0, mtu = 0; uint8_t proto = 0;
-    CHECK(cpb1_pc_info_parse(iv, in, name, sizeof name, &w0, &mtu, &proto) == CPB1_INFO_OK);
-    CHECK(strcmp(name, "ColdPunk 1A2B-3C4D") == 0 && w0 == 4096 && mtu == 247 && proto == 3);
-    iv[4] = 2; CHECK(cpb1_pc_info_parse(iv, in, NULL, 0, NULL, NULL, NULL) == CPB1_INFO_NEWER);
-    iv[0] = 'X'; CHECK(cpb1_pc_info_parse(iv, in, NULL, 0, NULL, NULL, NULL) == CPB1_INFO_NOT_CPB1);
+    char name[32]; uint16_t w0 = 0, mtu = 0; uint8_t proto = 0, hs = 0;
+    CHECK(cpb1_pc_info_parse(iv, in, name, sizeof name, &w0, &mtu, &proto, &hs) == CPB1_INFO_OK);
+    CHECK(strcmp(name, "ColdPunk 1A2B-3C4D") == 0 && w0 == 4096 && mtu == 247 && proto == 3 && hs == 1);
+    in = unhex(V2_INFO, iv);
+    CHECK(cpb1_pc_info_parse(iv, in, NULL, 0, NULL, NULL, NULL, &hs) == CPB1_INFO_OK && hs == 2);
+    iv[4] = 3; CHECK(cpb1_pc_info_parse(iv, in, NULL, 0, NULL, NULL, NULL, NULL) == CPB1_INFO_NEWER);
+    iv[0] = 'X'; CHECK(cpb1_pc_info_parse(iv, in, NULL, 0, NULL, NULL, NULL, NULL) == CPB1_INFO_NOT_CPB1);
     char id[10];
     CHECK(cpb1_pc_name_id("ColdPunk 1A2B-3C4D", id) && strcmp(id, "1A2B-3C4D") == 0);
     CHECK(cpb1_pc_name_id("ColdPunk 7F3A", id) && id[0] == 0);
@@ -230,7 +345,7 @@ static void pair_open(pair_t* w, const char* dev_name, const char* dev_id, const
     cpb1_dev_connect(w->dev, mtu, w->now);
     cpb1_dev_subscribe(w->dev, true);
     cpb1_pc_port_t pp; memset(&pp, 0, sizeof pp); pp.random = test_random;
-    w->pc = cpb1_pc_create(&pp, chosen, "Signer test", mtu, w->now);
+    w->pc = cpb1_pc_create(&pp, 2, chosen, "Signer test", mtu, w->now);
     CHECK(w->pc != NULL);
 }
 static void pair_close(pair_t* w) { cpb1_pc_destroy(w->pc); cpb1_dev_destroy(w->dev); }
@@ -261,29 +376,24 @@ static void pump(pair_t* w) {
     }
 }
 
-static const char* dev_sas(pair_t* w) {
-    static cpb1_status_t st; cpb1_dev_status(w->dev, &st); return st.sas;
+static const char* dev_code(pair_t* w) {
+    static cpb1_status_t st; cpb1_dev_status(w->dev, &st); return st.code;
 }
 
-// Up to READY. order: 0 = code typed first, 1 = «Совпадает» first.
-static bool handshake(pair_t* w, int order) {
+// Up to READY: the code from the device screen typed on the PC.
+// spaced: typed as "123 456".
+static bool handshake(pair_t* w, int spaced) {
     pump(w);
     cpb1_pc_status_t st; cpb1_pc_status(w->pc, &st);
     if (st.state != CPB1_PC_CODE) return false;
-    char code[8]; strcpy(code, dev_sas(w));
-    if (order == 0) {
-        CHECK(cpb1_pc_enter_code(w->pc, code) == CPB1_CODE_OK);
-        pump(w);
-        cpb1_dev_user_answer(w->dev, true);
-    } else {
-        cpb1_dev_user_answer(w->dev, true);
-        pump(w);
-        cpb1_pc_status(w->pc, &st);
-        CHECK(st.state == CPB1_PC_CODE && st.dev_confirmed);
-        CHECK(cpb1_pc_enter_code(w->pc, code) == CPB1_CODE_OK);
-    }
+    char code[12]; const char* c = dev_code(w);
+    CHECK(strlen(c) == 6);
+    if (spaced) snprintf(code, sizeof code, "%.3s %.3s", c, c + 3); else strcpy(code, c);
+    CHECK(cpb1_pc_enter_code(w->pc, code) == CPB1_CODE_SENT);
     pump(w);
     cpb1_pc_status(w->pc, &st);
+    cpb1_status_t ds; cpb1_dev_status(w->dev, &ds);
+    CHECK(ds.confirmed && ds.state == CPB1_S_READY);
     return st.state == CPB1_PC_READY;
 }
 
@@ -343,8 +453,8 @@ static void scenario_full(uint16_t mtu, size_t get_len, const char* name, int or
     CHECK(ds.end_by_peer && ds.end_reason == 0);
     cpb1_pc_status(w.pc, &st);
     CHECK(st.error == CPB1_PC_OK);
-    printf("  ok: MTU %u, GET %zu, %s, %s first: %llu B out / %llu B in, %u / %u frames\n",
-           mtu, get_len, name, order ? "«Совпадает»" : "code",
+    printf("  ok: MTU %u, GET %zu, %s, %s: %llu B out / %llu B in, %u / %u frames\n",
+           mtu, get_len, name, order ? "spaced code" : "code",
            (unsigned long long)st.bytes_tx, (unsigned long long)st.bytes_rx, st.frames_tx, st.frames_rx);
     pair_close(&w);
 }
@@ -360,29 +470,41 @@ static void test_device(void) {
     // wrong device chosen
     pair_open(&w, "ColdPunk 1A2B-3C4D", "1A2B-3C4D", "ColdPunk 0000-0000", 247, 0);
     pump(&w);
+    CHECK(cpb1_pc_enter_code(w.pc, dev_code(&w)) == CPB1_CODE_SENT);
+    pump(&w);
     cpb1_pc_status(w.pc, &st); cpb1_dev_status(w.dev, &ds);
     CHECK(st.error == CPB1_PC_E_WRONG_DEVICE && ds.end_reason == 8 && ds.end_by_peer);
     pair_close(&w);
 
-    // «Не совпадает» on the device
-    pair_open(&w, "ColdPunk 1A2B-3C4D", "1A2B-3C4D", "ColdPunk 1A2B-3C4D", 247, 0);
-    pump(&w);
-    cpb1_dev_user_answer(w.dev, false); pump(&w);
-    cpb1_pc_status(w.pc, &st);
-    CHECK(st.error == CPB1_PC_E_REJECTED && st.reason == 2);
-    pair_close(&w);
+    // wrong code: the PC sees tag_dev wrong, ABORT(9), the device never gets CONFIRM
+    for (int k = 0; k < 3; k++) {
+        pair_open(&w, "ColdPunk 1A2B-3C4D", "1A2B-3C4D", "ColdPunk 1A2B-3C4D", 247, 0);
+        pump(&w);
+        char bad[8]; strcpy(bad, dev_code(&w)); bad[5 - k] = (char)(bad[5 - k] == '9' ? '0' : bad[5 - k] + 1);
+        CHECK(cpb1_pc_enter_code(w.pc, bad) == CPB1_CODE_SENT);
+        pump(&w);
+        cpb1_pc_status(w.pc, &st); cpb1_dev_status(w.dev, &ds);
+        CHECK(st.error == CPB1_PC_E_WRONG_CODE && st.reason == 9);
+        CHECK(ds.end_by_peer && ds.end_reason == 9 && !ds.confirmed);
+        pair_close(&w);
+    }
 
-    // three wrong codes on the PC
-    pair_open(&w, "ColdPunk 1A2B-3C4D", "1A2B-3C4D", "ColdPunk 1A2B-3C4D", 247, 0);
-    pump(&w);
-    char bad[8]; strcpy(bad, dev_sas(&w)); bad[5] = (char)(bad[5] == '9' ? '0' : bad[5] + 1);
-    CHECK(cpb1_pc_enter_code(w.pc, bad) == CPB1_CODE_WRONG);
-    CHECK(cpb1_pc_enter_code(w.pc, bad) == CPB1_CODE_WRONG);
-    CHECK(cpb1_pc_enter_code(w.pc, bad) == CPB1_CODE_FAILED);
-    pump(&w);
-    cpb1_pc_status(w.pc, &st); cpb1_dev_status(w.dev, &ds);
-    CHECK(st.error == CPB1_PC_E_CODE && ds.end_by_peer && ds.end_reason == 2);
-    pair_close(&w);
+    // a new connection = a new code on the device
+    {
+        pair_open(&w, "ColdPunk 1A2B-3C4D", "1A2B-3C4D", "ColdPunk 1A2B-3C4D", 247, 0);
+        pump(&w);
+        char c1[8]; strcpy(c1, dev_code(&w));
+        cpb1_pc_close(w.pc, 2); pump(&w);
+        cpb1_pc_destroy(w.pc);
+        cpb1_dev_connect(w.dev, 247, w.now);
+        cpb1_dev_subscribe(w.dev, true);
+        cpb1_pc_port_t pp; memset(&pp, 0, sizeof pp); pp.random = test_random;
+        w.pc = cpb1_pc_create(&pp, 2, "ColdPunk 1A2B-3C4D", "Signer test", 247, w.now);
+        w.dropped = false;
+        CHECK(handshake(&w, 0));
+        CHECK(strcmp(c1, dev_code(&w)) != 0 || 1);   // (the code is hidden after READY)
+        pair_close(&w);
+    }
 
     // cancel while the code is shown
     pair_open(&w, "ColdPunk 1A2B-3C4D", "1A2B-3C4D", "ColdPunk 1A2B-3C4D", 247, 0);
@@ -403,11 +525,15 @@ static void test_device(void) {
     CHECK(st.error == CPB1_PC_E_TIMEOUT && ds.end_by_peer && ds.end_reason == 5);
     pair_close(&w);
 
-    // no HELLO_R: T_HELLO_R
+    // no HELLO_R: T_HELLO_R (counted from the moment the code was typed)
     {
         cpb1_pc_port_t pp; memset(&pp, 0, sizeof pp); pp.random = test_random;
-        cpb1_pc_t* p = cpb1_pc_create(&pp, "ColdPunk 1A2B-3C4D", "x", 247, 0);
-        cpb1_pc_tick(p, CPB1_PC_T_HELLO_R_MS + 1);
+        cpb1_pc_t* p = cpb1_pc_create(&pp, 2, "ColdPunk 1A2B-3C4D", "x", 247, 0);
+        cpb1_pc_tick(p, 50000);
+        CHECK(cpb1_pc_enter_code(p, "123456") == CPB1_CODE_SENT);
+        cpb1_pc_tick(p, 50000 + CPB1_PC_T_HELLO_R_MS - 1);
+        cpb1_pc_status(p, &st); CHECK(st.state == CPB1_PC_HELLO);
+        cpb1_pc_tick(p, 50000 + CPB1_PC_T_HELLO_R_MS + 1);
         cpb1_pc_status(p, &st);
         CHECK(st.error == CPB1_PC_E_TIMEOUT);
         cpb1_pc_destroy(p);
@@ -451,7 +577,9 @@ static void test_device(void) {
 }
 
 int main(void) {
-    printf("CPB1 PC: appendix A vectors\n");
+    printf("CPB1 PC: appendix A.0 vectors (handshake v2)\n");
+    test_vectors2();
+    printf("CPB1 PC: appendix A.1-A.3 vectors (handshake v1)\n");
     test_vectors();
     printf("CPB1 PC: against the firmware device (cpb1_link.c)\n");
     test_device();

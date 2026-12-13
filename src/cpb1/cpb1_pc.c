@@ -1,4 +1,4 @@
-// CPB1 PC endpoint (ColdPunk tools/docs/ble_link.md v1.3, ble_client.md v1.1).
+// CPB1 PC endpoint (ColdPunk tools/docs/ble_link.md v2.0, ble_client.md v2.0).
 // A C port of tools/ble_link/cpb1_client.py (Cpb1Client) without asyncio:
 // the program pumps frames in and out, this file keeps the state.
 //
@@ -11,6 +11,7 @@
 #include "crypto/aead_chacha.h"
 #include "crypto/hash.h"
 #include "crypto/memzero.h"
+#include "crypto/pake.h"
 #include "crypto/x25519.h"
 
 // src/cpa1/cpa1_os_random.c (the same OS generator as the sound link)
@@ -22,7 +23,8 @@ extern bool cpa1_os_random(void* out, size_t n);
 
 #define REC_HELLO    0x01
 #define REC_HELLO_R  0x02
-#define REC_REVEAL   0x03
+#define REC_REVEAL   0x03                   // v1
+#define REC_CONFIRM  0x03                   // v2
 #define REC_ABORT    0x04
 #define REC_SEALED   0x10
 #define IN_CONFIRMED 0x01
@@ -52,9 +54,11 @@ struct cpb1_pc {
     uint8_t  reason;
 
     // session
-    uint8_t  sk[32], pk[32], nonce[16];
+    uint8_t  hs;                           // handshake version 1 / 2
+    uint8_t  sk[32], pk[32], nonce[16];    // v1 sk_pc / pk_pc; v2 y_pc / Y_pc
     uint32_t link_id;
-    uint8_t  hello[39 + CPB1_PC_PROG_MAX];  size_t hello_n;
+    char     program[CPB1_PC_PROG_MAX + 1];
+    uint8_t  hello[55 + CPB1_PC_PROG_MAX];  size_t hello_n;
     uint8_t  k_pd[32], k_dp[32];
     char     sas[7];
     bool     keys, code_ok, dev_confirmed;
@@ -62,7 +66,8 @@ struct cpb1_pc {
     char     dev_name[CPB1_PC_NAME_MAX + 1];
     char     dev_id[17];
     uint64_t ctr_tx, ctr_rx;
-    uint32_t t_start;                      // HELLO sent / REVEAL sent
+    uint32_t t_start;                      // state entered (timeouts)
+    uint32_t now;                          // last time seen (tick / frames)
 
     // transport, send side (ble_client.md §6.1)
     uint16_t tx_seq;
@@ -112,6 +117,7 @@ static bool  p_random(const cpb1_pc_t* p, void* out, size_t n) {
 
 static void wipe_keys(cpb1_pc_t* p) {
     mw_memzero(p->sk, sizeof p->sk);
+    mw_memzero(p->pk, sizeof p->pk);
     mw_memzero(p->k_pd, sizeof p->k_pd);
     mw_memzero(p->k_dp, sizeof p->k_dp);
     mw_memzero(p->sas, sizeof p->sas);
@@ -224,10 +230,11 @@ bool cpb1_pc_name_id(const char* n, char out[10]) {
     return true;
 }
 int cpb1_pc_info_parse(const uint8_t* v, size_t n, char* name, size_t cap,
-                    uint16_t* w0, uint16_t* mtu, uint8_t* proto) {
+                    uint16_t* w0, uint16_t* mtu, uint8_t* proto, uint8_t* hs) {
     if (name && cap) name[0] = 0;
     if (!v || n < 12 || memcmp(v, "CPB1", 4) != 0) return CPB1_INFO_NOT_CPB1;
-    if (v[4] != 1) return CPB1_INFO_NEWER;
+    if (v[4] != 1 && v[4] != 2) return CPB1_INFO_NEWER;
+    if (hs) *hs = v[4];
     size_t k = v[11];
     if (12 + k > n) return CPB1_INFO_NOT_CPB1;
     if (proto) *proto = v[6];
@@ -241,11 +248,12 @@ int cpb1_pc_info_parse(const uint8_t* v, size_t n, char* name, size_t cap,
 }
 
 // ------------------------------------------------------------------ create
-cpb1_pc_t* cpb1_pc_create_ex(const cpb1_pc_port_t* port, const char* chosen_name,
+cpb1_pc_t* cpb1_pc_create_ex(const cpb1_pc_port_t* port, uint8_t hs_version, const char* chosen_name,
                              const char* program, uint16_t mtu, uint32_t now_ms,
                              const uint8_t sk_pc[32], const uint8_t nonce_pc[16], uint32_t link_id) {
     cpb1_pc_port_t pt = {0};
     if (port) pt = *port;
+    if (hs_version != 1 && hs_version != 2) return NULL;
     if (!chosen_name || strlen(chosen_name) == 0 || strlen(chosen_name) > CPB1_PC_NAME_MAX) return NULL;
     cpb1_pc_t* p = (cpb1_pc_t*)(pt.alloc ? pt.alloc(sizeof *p) : malloc(sizeof *p));
     if (!p) return NULL;
@@ -268,33 +276,39 @@ cpb1_pc_t* cpb1_pc_create_ex(const cpb1_pc_port_t* port, const char* chosen_name
         uint8_t r[4]; ok = p_random(p, r, 4); p->link_id = get32(r);
     }
     if (!ok) { cpb1_pc_destroy(p); return NULL; }
-    mw_x25519_base(p->pk, p->sk);
+    p->hs = hs_version;
+    size_t m = program ? strlen(program) : 0;
+    if (m > CPB1_PC_PROG_MAX) {                        // cut on a UTF-8 character boundary
+        m = CPB1_PC_PROG_MAX;
+        while (m > 0 && ((uint8_t)program[m] & 0xC0) == 0x80) m--;
+    }
+    if (m) memcpy(p->program, program, m);
+    p->program[m] = 0;
+    queue_credit(p);                                   // my credit for the device (§6.3)
+    p->t_start = p->now = now_ms;
+    if (p->hs == 2) {                                  // the code first (client §7.1)
+        p->state = CPB1_PC_CODE;
+        return p;
+    }
 
-    // HELLO body (§8.2)
+    // v1: HELLO body (§8.7) right away
+    mw_x25519_base(p->pk, p->sk);
     uint8_t* h = p->hello;
     h[0] = 1; h[1] = 0; put32(h + 2, p->link_id);
     mw_sha256_ctx c; mw_sha256_init(&c);
     mw_sha256_update(&c, (const uint8_t*)"cpb1 commit", 11);
     mw_sha256_update(&c, p->pk, 32); mw_sha256_update(&c, p->nonce, 16);
     mw_sha256_final(&c, h + 6);
-    size_t m = program ? strlen(program) : 0;
-    if (m > CPB1_PC_PROG_MAX) {                        // cut on a UTF-8 character boundary
-        m = CPB1_PC_PROG_MAX;
-        while (m > 0 && ((uint8_t)program[m] & 0xC0) == 0x80) m--;
-    }
     h[38] = (uint8_t)m; if (m) memcpy(h + 39, program, m);
     p->hello_n = 39 + m;
-
-    queue_credit(p);                                   // my credit for the device (§6.3)
     queue_record(p, REC_HELLO, p->hello, p->hello_n);
     p->state = CPB1_PC_HELLO;
-    p->t_start = now_ms;
     return p;
 }
 
-cpb1_pc_t* cpb1_pc_create(const cpb1_pc_port_t* port, const char* chosen_name,
+cpb1_pc_t* cpb1_pc_create(const cpb1_pc_port_t* port, uint8_t hs_version, const char* chosen_name,
                           const char* program, uint16_t mtu, uint32_t now_ms) {
-    return cpb1_pc_create_ex(port, chosen_name, program, mtu, now_ms, NULL, NULL, 0);
+    return cpb1_pc_create_ex(port, hs_version, chosen_name, program, mtu, now_ms, NULL, NULL, 0);
 }
 
 void cpb1_pc_destroy(cpb1_pc_t* p) {
@@ -320,7 +334,7 @@ void cpb1_pc_set_mtu(cpb1_pc_t* p, uint16_t mtu) {
 
 // ------------------------------------------------------------------ session
 static void go_ready_if_both(cpb1_pc_t* p) {
-    if (p->state != CPB1_PC_CODE || !p->code_ok || !p->dev_confirmed) return;
+    if (p->state != (p->hs == 2 ? CPB1_PC_CONFIRM : CPB1_PC_CODE) || !p->code_ok || !p->dev_confirmed) return;
     p->state = CPB1_PC_READY;
     for (unsigned i = 0; i < p->pend_cnt; i++) {       // messages queued before READY
         if (p->state == CPB1_PC_READY && queue_sealed(p, IN_LINK, p->pend[i].p, p->pend[i].n))
@@ -333,14 +347,71 @@ static void go_ready_if_both(cpb1_pc_t* p) {
 static void on_abort(cpb1_pc_t* p, const uint8_t* b, uint32_t n) {
     uint8_t r = n ? b[0] : 0;
     cpb1_pc_error_t e = CPB1_PC_E_ABORT;
-    if (r == CPB1_PC_R_USER && p->state == CPB1_PC_CODE) e = CPB1_PC_E_REJECTED;
+    if (r == CPB1_PC_R_USER && p->hs == 1 && p->state == CPB1_PC_CODE) e = CPB1_PC_E_REJECTED;
+    else if (r == CPB1_PC_R_CODE && p->hs == 2) e = CPB1_PC_E_WRONG_CODE;
     else if (r == CPB1_PC_R_VERSION) e = CPB1_PC_E_VERSION;
     else if (r == CPB1_PC_R_NAME) e = CPB1_PC_E_WRONG_DEVICE;
     p->tx_len = 0;
     end(p, e, r, -1, false);
 }
 
+// v2 (§8.2, §8.3, client §7.1 steps 3-6).
+static void on_hello_r2(cpb1_pc_t* p, const uint8_t* b, uint32_t n, uint32_t now) {
+    if (n < 68 || n != 68u + b[67] || b[67] < 1 || b[67] > CPB1_PC_NAME_MAX) {
+        end(p, CPB1_PC_E_TRANSPORT, CPB1_PC_R_FORMAT, CPB1_PC_R_FORMAT, false); return;
+    }
+    if (b[0] != 2 || b[1] != 0 || b[66] != 3) {        // version, flags, protocol 3
+        end(p, CPB1_PC_E_VERSION, CPB1_PC_R_VERSION, CPB1_PC_R_VERSION, false); return;
+    }
+    const unsigned nl = b[67];
+    memcpy(p->dev_name, b + 68, nl); p->dev_name[nl] = 0;
+    for (unsigned i = 0; i < nl; i++)
+        if ((uint8_t)p->dev_name[i] < 0x20 || (uint8_t)p->dev_name[i] > 0x7E) p->dev_name[i] = '?';
+    if (strlen(p->chosen) != nl || memcmp(p->chosen, b + 68, nl) != 0) {
+        end(p, CPB1_PC_E_WRONG_DEVICE, CPB1_PC_R_NAME, CPB1_PC_R_NAME, false); return;
+    }
+    // ISK = PAKE(y_pc, Y_dev); Y_dev or K all zero: ABORT(6)
+    const uint8_t* y_dev = b + 2;
+    uint8_t isk[32];
+    bool ok = !mw_ct_is_zero(y_dev, 32) &&
+              mw_pake_isk(isk, p->sk, y_dev, p->pk, y_dev, p->hello + 2, 20);
+    mw_memzero(p->sk, sizeof p->sk);
+    if (!ok) {
+        mw_memzero(isk, sizeof isk);
+        end(p, CPB1_PC_E_CRYPTO, CPB1_PC_R_CRYPTO, CPB1_PC_R_CRYPTO, false); return;
+    }
+    // th = SHA256("ColdPunk-ble-v2" | len | HELLO | len | HELLO_R without tag_dev)
+    uint8_t th[32], len4[4];
+    mw_sha256_ctx c; mw_sha256_init(&c);
+    mw_sha256_update(&c, (const uint8_t*)"ColdPunk-ble-v2", 15);
+    put32(len4, (uint32_t)p->hello_n); mw_sha256_update(&c, len4, 4); mw_sha256_update(&c, p->hello, p->hello_n);
+    put32(len4, n - 16);               mw_sha256_update(&c, len4, 4);
+    mw_sha256_update(&c, b, 50); mw_sha256_update(&c, b + 66, n - 66);
+    mw_sha256_final(&c, th);
+    uint8_t prk[32], tag_dev[16], tag_pc[16];
+    mw_hkdf_extract(prk, th, 32, isk, 32);
+    mw_hkdf_expand(p->k_pd, 32, prk, (const uint8_t*)"cpb2 key pc->dev", 16);
+    mw_hkdf_expand(p->k_dp, 32, prk, (const uint8_t*)"cpb2 key dev->pc", 16);
+    mw_hkdf_expand(tag_dev, 16, prk, (const uint8_t*)"cpb2 confirm dev", 16);
+    mw_hkdf_expand(tag_pc, 16, prk, (const uint8_t*)"cpb2 confirm pc", 15);
+    mw_memzero(isk, sizeof isk); mw_memzero(prk, sizeof prk); mw_memzero(th, sizeof th);
+    mw_memzero(&c, sizeof c);
+    const int good = mw_ct_equal(tag_dev, b + 50, 16);
+    mw_memzero(tag_dev, sizeof tag_dev);
+    if (!good) {                                       // wrong code or another device: NO CONFIRM
+        mw_memzero(tag_pc, sizeof tag_pc);
+        end(p, CPB1_PC_E_WRONG_CODE, CPB1_PC_R_CODE, CPB1_PC_R_CODE, false); return;
+    }
+    queue_record(p, REC_CONFIRM, tag_pc, 16);
+    mw_memzero(tag_pc, sizeof tag_pc);
+    p->keys = true;
+    p->code_ok = true;
+    p->state = CPB1_PC_CONFIRM;
+    p->t_start = now;
+}
+
 static void on_hello_r(cpb1_pc_t* p, const uint8_t* b, uint32_t n, uint32_t now) {
+    if (p->hs == 2) { on_hello_r2(p, b, n, now); return; }
     if (n < 52 || n != 52u + b[51] || b[51] < 1 || b[51] > CPB1_PC_NAME_MAX) {
         end(p, CPB1_PC_E_TRANSPORT, CPB1_PC_R_FORMAT, CPB1_PC_R_FORMAT, false); return;
     }
@@ -450,7 +521,17 @@ static void on_record(cpb1_pc_t* p, uint8_t t, const uint8_t* b, uint32_t n, uin
         else if (t == REC_HELLO_R) on_hello_r(p, b, n, now);
         else end(p, CPB1_PC_E_TRANSPORT, CPB1_PC_R_FORMAT, CPB1_PC_R_FORMAT, false);
         break;
+    case CPB1_PC_CONFIRM:                          // v2: CONFIRMED or ABORT (9: wrong code)
+        if (t == REC_SEALED) on_sealed(p, b, n);
+        else if (t == REC_ABORT) on_abort(p, b, n);
+        else end(p, CPB1_PC_E_TRANSPORT, CPB1_PC_R_FORMAT, CPB1_PC_R_FORMAT, false);
+        break;
     case CPB1_PC_CODE:
+        if (p->hs == 2) {                          // v2: nothing sent but CREDIT yet
+            if (t == REC_ABORT) on_abort(p, b, n);
+            else end(p, CPB1_PC_E_TRANSPORT, CPB1_PC_R_FORMAT, CPB1_PC_R_FORMAT, false);
+            break;
+        }
         if (t == REC_SEALED) on_sealed(p, b, n);
         else if (t == REC_ABORT && !p->dev_confirmed) on_abort(p, b, n);
         else if (p->dev_confirmed) fail_crypto(p);   // plain record after CONFIRMED
@@ -501,6 +582,7 @@ static void parse_records(cpb1_pc_t* p, uint32_t now) {
 
 void cpb1_pc_on_frame(cpb1_pc_t* p, const uint8_t* f, size_t n, uint32_t now_ms) {
     if (!p || p->state == CPB1_PC_ENDED) return;
+    p->now = now_ms;
     p->frames_rx++;
     if (n < 1) { fail_transport(p); return; }
     switch (f[0]) {
@@ -566,10 +648,13 @@ size_t cpb1_pc_next_frame(cpb1_pc_t* p, uint8_t* out, size_t cap) {
 
 void cpb1_pc_tick(cpb1_pc_t* p, uint32_t now_ms) {
     if (!p) return;
+    p->now = now_ms;
     uint32_t el = now_ms - p->t_start;
-    if (p->state == CPB1_PC_HELLO && el > CPB1_PC_T_HELLO_R_MS)
-        end(p, CPB1_PC_E_TIMEOUT, CPB1_PC_R_TIMEOUT, CPB1_PC_R_TIMEOUT, false);
-    else if (p->state == CPB1_PC_CODE && el > CPB1_PC_T_CODE_MS)
+    uint32_t lim = 0;
+    if (p->state == CPB1_PC_HELLO) lim = CPB1_PC_T_HELLO_R_MS;
+    else if (p->state == CPB1_PC_CODE) lim = p->hs == 2 ? CPB1_PC_T_CODE_MS : CPB1_PC_T_CODE1_MS;
+    else if (p->state == CPB1_PC_CONFIRM) lim = CPB1_PC_T_CONFIRMED_MS;
+    if (lim && el > lim)
         end(p, CPB1_PC_E_TIMEOUT, CPB1_PC_R_TIMEOUT, CPB1_PC_R_TIMEOUT, false);
 }
 
@@ -586,13 +671,40 @@ bool cpb1_pc_drop_wanted(const cpb1_pc_t* p) {
     return p->tx_len == 0 || p->sent >= p->peer_limit;   // the rest cannot go out anyway
 }
 
+// v2: the PAKE share with the code, then HELLO (§8.2, §8.3, client §7.1 step 2).
+static cpb1_code_res_t send_hello2(cpb1_pc_t* p, const char code[7], uint32_t now) {
+    uint8_t* h = p->hello;
+    h[0] = 2; h[1] = 0; put32(h + 2, p->link_id); memcpy(h + 6, p->nonce, 16);
+    char ci[5 + CPB1_PC_NAME_MAX + 1];
+    memcpy(ci, "cpb2 ", 5); strcpy(ci + 5, p->chosen);
+    uint8_t g[32];
+    mw_pake_generator(g, code, ci, h + 2, 20);         // sid = link_id | nonce_pc
+    bool ok = mw_pake_share(p->pk, p->sk, g);
+    mw_memzero(g, sizeof g);
+    if (!ok) { end(p, CPB1_PC_E_CRYPTO, CPB1_PC_R_CRYPTO, CPB1_PC_R_CRYPTO, false); return CPB1_CODE_NOT_NOW; }
+    memcpy(h + 22, p->pk, 32);
+    size_t m = strlen(p->program);
+    h[54] = (uint8_t)m; if (m) memcpy(h + 55, p->program, m);
+    p->hello_n = 55 + m;
+    queue_record(p, REC_HELLO, p->hello, p->hello_n);
+    p->state = CPB1_PC_HELLO;
+    p->t_start = now;
+    return CPB1_CODE_SENT;
+}
+
 cpb1_code_res_t cpb1_pc_enter_code(cpb1_pc_t* p, const char* typed) {
-    if (!p || p->state != CPB1_PC_CODE || !p->keys || p->code_ok) return CPB1_CODE_NOT_NOW;
+    if (!p || p->state != CPB1_PC_CODE || (p->hs == 1 && (!p->keys || p->code_ok))) return CPB1_CODE_NOT_NOW;
     char d[7]; int k = 0;
     for (const char* s = typed ? typed : ""; *s; s++) {
         if (*s >= '0' && *s <= '9') { if (k >= 6) { mw_memzero(d, sizeof d); return CPB1_CODE_FORMAT; } d[k++] = *s; }
     }
     if (k != 6) { mw_memzero(d, sizeof d); return CPB1_CODE_FORMAT; }
+    d[6] = 0;
+    if (p->hs == 2) {
+        cpb1_code_res_t r = send_hello2(p, d, p->now);
+        mw_memzero(d, sizeof d);
+        return r;
+    }
     int eq = mw_ct_equal(d, p->sas, 6);
     mw_memzero(d, sizeof d);
     if (eq) {
@@ -655,6 +767,7 @@ void cpb1_pc_status(const cpb1_pc_t* p, cpb1_pc_status_t* st) {
     memset(st, 0, sizeof *st);
     if (!p) { st->state = CPB1_PC_ENDED; return; }
     st->state = p->state; st->error = p->error; st->reason = p->reason;
+    st->hs_version = p->hs;
     if (p->code_ok && p->state != CPB1_PC_ENDED) memcpy(st->sas, p->sas, 7);
     strcpy(st->device_name, p->dev_name);
     strcpy(st->device_id, p->dev_id);
@@ -692,6 +805,7 @@ const char* cpb1_pc_error_text(cpb1_pc_error_t e) {
     case CPB1_PC_E_CANCELLED:    return "cancelled";
     case CPB1_PC_E_LOST:         return "Bluetooth connection lost";
     case CPB1_PC_E_VERSION:      return "unsupported version";
+    case CPB1_PC_E_WRONG_CODE:   return "wrong code";
     }
     return "?";
 }

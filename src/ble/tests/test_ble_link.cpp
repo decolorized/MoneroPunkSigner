@@ -110,21 +110,17 @@ int main(int argc, char **argv)
     const QString sasFile = tmp.filePath(QStringLiteral("sas.txt"));
     BleLink *link = BleLink::instance();
 
-    // 1. Полный сеанс
+    // 1. Полный сеанс (версия 2: код вводится до HELLO, проверяет устройство)
     CHECK(connectUntilCode(helper, sasFile, QString()));
     const QString sas = readSas(sasFile);
     CHECK(sas.size() == 6);
-    // «Совпадает» уже нажато: READY только после ввода кода
-    CHECK(waitFor([&] { return link->stats().devConfirmed; }, 5000));
+    CHECK(link->stats().hsVersion == 2);
+    CHECK(link->enterCode(QStringLiteral("12345")) == BleLink::CodeFormat);
     CHECK(link->state() == BleLink::Code);
-    CHECK(link->code().isEmpty());                         // свой код не показан до ввода
-    int left = 0;
-    CHECK(link->enterCode(QStringLiteral("000000") == sas ? QStringLiteral("000001") : QStringLiteral("000000"), &left)
-          == BleLink::CodeWrong && left == 2);
-    CHECK(link->enterCode(sas.left(3) + QLatin1Char(' ') + sas.mid(3)) == BleLink::CodeOk);
+    CHECK(link->enterCode(sas.left(3) + QLatin1Char(' ') + sas.mid(3)) == BleLink::CodeSent);
     CHECK(waitFor([&] { return link->isReady(); }, 5000));
     CHECK(link->stats().deviceId == QLatin1String("1A2B-3C4D"));
-    CHECK(link->code().remove(QLatin1Char(' ')) == sas);
+    CHECK(link->code().isEmpty());
 
     std::atomic_bool done{false};
     bool okPing = false, okPut = false, okGet = false;
@@ -170,22 +166,41 @@ int main(int argc, char **argv)
     link->disconnectLink();
     CHECK(waitFor([&] { return link->state() == BleLink::Idle; }, 3000));
 
-    // 2. Три неверных кода -> ABORT(2), Lost
+    // 2. Неверный код: новое соединение, новый код, попытка 2 — верный
+    int wrongSeen = 0;
+    QObject::connect(link, &BleLink::codeWrong, [&](int attempt) { wrongSeen = attempt; });
     CHECK(connectUntilCode(helper, sasFile, QString()));
-    const QString sas2 = readSas(sasFile);
-    const QString bad = sas2 == QLatin1String("111111") ? QStringLiteral("222222") : QStringLiteral("111111");
-    CHECK(link->enterCode(bad) == BleLink::CodeWrong);
-    CHECK(link->enterCode(bad) == BleLink::CodeWrong);
-    CHECK(link->enterCode(bad) == BleLink::CodeFailed);
-    CHECK(waitFor([&] { return link->state() == BleLink::Lost; }, 3000));
-    CHECK(link->lastError().contains(QLatin1String("Wrong code")));
-    std::printf("  3 wrong codes: %s\n", qPrintable(link->lastError()));
+    QString c1 = readSas(sasFile);
+    QFile::remove(sasFile);
+    QString bad = c1 == QLatin1String("111111") ? QStringLiteral("222222") : QStringLiteral("111111");
+    CHECK(link->enterCode(bad) == BleLink::CodeSent);
+    CHECK(waitFor([&] { return wrongSeen == 2; }, 5000));
+    CHECK(waitFor([&] { return link->state() == BleLink::Code; }, 8000));
+    CHECK(link->stats().codeAttempt == 2 && !link->stats().codeChecking);
+    const QString c2 = readSas(sasFile);
+    CHECK(c2.size() == 6);
+    CHECK(link->enterCode(c2) == BleLink::CodeSent);
+    CHECK(waitFor([&] { return link->isReady(); }, 5000));
+    std::printf("  wrong code, then right on try 2: ok\n");
+    link->disconnectLink();
+    CHECK(waitFor([&] { return link->state() == BleLink::Idle; }, 3000));
 
-    // 3. «Не совпадает» на устройстве
-    CHECK(connectUntilCode(helper, sasFile, QStringLiteral("reject")));
+    // 3. Три неверных кода (три соединения) -> Lost
+    wrongSeen = 0;
+    CHECK(connectUntilCode(helper, sasFile, QString()));
+    for (int i = 1; i <= 3; ++i) {
+        const QString c = readSas(sasFile);
+        QFile::remove(sasFile);
+        bad = c == QLatin1String("111111") ? QStringLiteral("222222") : QStringLiteral("111111");
+        CHECK(link->enterCode(bad) == BleLink::CodeSent);
+        if (i < 3) {
+            CHECK(waitFor([&] { return wrongSeen == i + 1; }, 5000));
+            CHECK(waitFor([&] { return link->state() == BleLink::Code; }, 8000));
+        }
+    }
     CHECK(waitFor([&] { return link->state() == BleLink::Lost; }, 5000));
-    CHECK(link->lastError().contains(QString::fromUtf8("Не совпадает")));
-    std::printf("  rejected: %s\n", qPrintable(link->lastError()));
+    CHECK(link->lastError().contains(QLatin1String("three times")));
+    std::printf("  3 wrong codes: %s\n", qPrintable(link->lastError()));
 
     // 4. Отмена во время ввода кода
     CHECK(connectUntilCode(helper, sasFile, QString()));

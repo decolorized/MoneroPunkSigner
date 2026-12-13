@@ -112,21 +112,14 @@ int main(int argc, char **argv)
     const QString sasFile = tmp.filePath(QStringLiteral("sas.txt"));
     BleLink *link = BleLink::instance();
 
-    // 1. Полный сеанс
+    // 1. Полный сеанс (версия 2)
     CHECK(connectUntilCode(helper, sasFile, QString()));
     const QString sas = readSas(sasFile);
     CHECK(sas.size() == 6);
-    // «Совпадает» уже нажато: READY только после ввода кода
-    CHECK(waitFor([&] { return link->stats().devConfirmed; }, 5000));
-    CHECK(link->state() == BleLink::Code);
-    CHECK(link->code().isEmpty());                         // свой код не показан до ввода
-    int left = 0;
-    CHECK(link->enterCode(QStringLiteral("000000") == sas ? QStringLiteral("000001") : QStringLiteral("000000"), &left)
-          == BleLink::CodeWrong && left == 2);
-    CHECK(link->enterCode(sas.left(3) + QLatin1Char(' ') + sas.mid(3)) == BleLink::CodeOk);
+    CHECK(link->enterCode(QStringLiteral("12345")) == BleLink::CodeFormat);
+    CHECK(link->enterCode(sas.left(3) + QLatin1Char(' ') + sas.mid(3)) == BleLink::CodeSent);
     CHECK(waitFor([&] { return link->isReady(); }, 5000));
     CHECK(link->stats().deviceId == QLatin1String("1A2B-3C4D"));
-    CHECK(link->code().remove(QLatin1Char(' ')) == sas);
 
     std::atomic_bool done{false};
     bool okPing = false, okPut = false, okGet = false;
@@ -172,22 +165,22 @@ int main(int argc, char **argv)
     link->disconnectLink();
     CHECK(waitFor([&] { return link->state() == BleLink::Idle; }, 3000));
 
-    // 2. Три неверных кода -> ABORT(2), Lost
+    // 2. Неверный код: BleLink переподключается сам, новый код, верный
+    int wrongSeen = 0;
+    QObject::connect(link, &BleLink::codeWrong, [&](int attempt) { wrongSeen = attempt; });
     CHECK(connectUntilCode(helper, sasFile, QString()));
-    const QString sas2 = readSas(sasFile);
-    const QString bad = sas2 == QLatin1String("111111") ? QStringLiteral("222222") : QStringLiteral("111111");
-    CHECK(link->enterCode(bad) == BleLink::CodeWrong);
-    CHECK(link->enterCode(bad) == BleLink::CodeWrong);
-    CHECK(link->enterCode(bad) == BleLink::CodeFailed);
-    CHECK(waitFor([&] { return link->state() == BleLink::Lost; }, 3000));
-    CHECK(link->lastError().contains(QLatin1String("Wrong code")));
-    std::printf("  3 wrong codes: %s\n", qPrintable(link->lastError()));
-
-    // 3. «Не совпадает» на устройстве
-    CHECK(connectUntilCode(helper, sasFile, QStringLiteral("reject")));
-    CHECK(waitFor([&] { return link->state() == BleLink::Lost; }, 5000));
-    CHECK(link->lastError().contains(QString::fromUtf8("Не совпадает")));
-    std::printf("  rejected: %s\n", qPrintable(link->lastError()));
+    const QString c1 = readSas(sasFile);
+    QFile::remove(sasFile);
+    CHECK(link->enterCode(c1 == QLatin1String("111111") ? QStringLiteral("222222") : QStringLiteral("111111"))
+          == BleLink::CodeSent);
+    CHECK(waitFor([&] { return wrongSeen == 2; }, 5000));
+    CHECK(waitFor([&] { return link->state() == BleLink::Code; }, 8000));
+    const QString c2 = readSas(sasFile);
+    CHECK(link->enterCode(c2) == BleLink::CodeSent);
+    CHECK(waitFor([&] { return link->isReady(); }, 5000));
+    std::printf("  wrong code, then right on try 2: ok\n");
+    link->disconnectLink();
+    CHECK(waitFor([&] { return link->state() == BleLink::Idle; }, 3000));
 
     // 4. Отмена во время ввода кода
     CHECK(connectUntilCode(helper, sasFile, QString()));
@@ -203,8 +196,7 @@ int main(int argc, char **argv)
     // 6. Обрыв посреди PUT
     CHECK(connectUntilCode(helper, sasFile, QString()));
     const QString sas6 = readSas(sasFile);
-    CHECK(waitFor([&] { return link->stats().devConfirmed; }, 5000));
-    CHECK(link->enterCode(sas6) == BleLink::CodeOk);
+    CHECK(link->enterCode(sas6) == BleLink::CodeSent);
     CHECK(waitFor([&] { return link->isReady(); }, 5000));
     fakeWinRtDropAfterWrites(40);
     std::atomic_bool done6{false};

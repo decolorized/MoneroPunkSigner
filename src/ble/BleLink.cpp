@@ -36,6 +36,7 @@ QString reasonText(int r)
     case 6: return QStringLiteral("cipher check failed");
     case 7: return QStringLiteral("bad record or frame");
     case 8: return QStringLiteral("another device was chosen");
+    case 9: return QStringLiteral("wrong code");
     default: return QStringLiteral("reason %1").arg(r);
     }
 }
@@ -209,6 +210,9 @@ bool BleLink::connectTo(const Device &dev, const QString &programName, QString *
     m_program = prog.left(CPB1_PC_PROG_MAX);
     m_connectStart = nowMs();
     m_codeAsked = false;
+    m_codeSent = false;
+    m_attempt = 1;
+    m_retrying = false;
     m_closing = false;
     {
         std::lock_guard<std::mutex> lk(m_mx);
@@ -237,8 +241,9 @@ void BleLink::onOpened(int mtu, const QByteArray &info)
     if (state() != Connecting)
         return;
     char name[CPB1_PC_NAME_MAX + 8] = {0};
+    uint8_t hs = 0;
     const int ir = cpb1_pc_info_parse(reinterpret_cast<const uint8_t *>(info.constData()), size_t(info.size()),
-                                      name, sizeof name, nullptr, nullptr, nullptr);
+                                      name, sizeof name, nullptr, nullptr, nullptr, &hs);
     if (ir == CPB1_INFO_NEWER) {
         m_radio->close();
         fail(tr("Update the program: the device uses a newer version of the exchange"));
@@ -250,7 +255,7 @@ void BleLink::onOpened(int mtu, const QByteArray &info)
         return;
     }
     const QByteArray chosen = m_chosen.name.toLatin1();
-    cpb1_pc_t *pc = cpb1_pc_create(nullptr, chosen.constData(), m_program.constData(), uint16_t(mtu), now32());
+    cpb1_pc_t *pc = cpb1_pc_create(nullptr, hs, chosen.constData(), m_program.constData(), uint16_t(mtu), now32());
     if (!pc) {
         m_radio->close();
         fail(tr("cannot start the Bluetooth session (no memory or no OS randomness)"));
@@ -265,8 +270,10 @@ void BleLink::onOpened(int mtu, const QByteArray &info)
     {
         std::lock_guard<std::mutex> lk(m_mx);
         m_stats.mtu = mtu;
+        m_stats.hsVersion = hs;
+        m_stats.codeAttempt = m_attempt;
     }
-    pump();   // CREDIT + HELLO сразу после подписки на TX (§5.2: устройство ждёт 10 с)
+    pump();   // CREDIT (v1 и HELLO) сразу после подписки на TX; v2 — затем спросить код
 }
 
 void BleLink::onFrame(const QByteArray &frame)
@@ -295,11 +302,15 @@ void BleLink::onRadioClosed(const QString &why)
         }
     }
     const State s = state();
+    if (m_retrying)                     // наш разрыв после неверного кода: новое соединение уже запланировано
+        return;
     if (m_closing || s == Idle || s == Lost || s == Scanning) {
         if (had || m_closing)
             endSession(QString(), true);
         return;
     }
+    if (had && retryAfterWrongCode())
+        return;
     QString text = endText();
     if (text.isEmpty())
         text = (!had && s == Connecting)
@@ -335,9 +346,15 @@ QString BleLink::endText() const
     case CPB1_PC_E_CRYPTO:
         return tr("Check failed: interference or a tampering attempt. Reconnect");
     case CPB1_PC_E_TIMEOUT:
+        if (st.hs_version == 2)
+            return m_codeAsked && !m_codeSent ? tr("The code was not typed in time")
+                                              : tr("The device does not answer");
         return st.code_tries_left < CPB1_PC_CODE_TRIES || st.sas[0] || m_codeAsked
             ? tr("The code was not confirmed in time")
             : tr("The device does not answer");
+    case CPB1_PC_E_WRONG_CODE:
+        return tr("Wrong code three times. A foreign device may be nearby. Check the name and "
+                  "reconnect");
     case CPB1_PC_E_CLOSED:
         if (st.reason == 4)
             return tr("The device closed the exchange (Bluetooth off, screen closed or device locked)");
@@ -352,7 +369,7 @@ QString BleLink::endText() const
     case CPB1_PC_E_LOST:
         return tr("Connection lost. Type the new code from the device screen after reconnecting");
     case CPB1_PC_E_VERSION:
-        return tr("Update the program: the device uses a newer version of the exchange");
+        return tr("The program and the device use different versions. Update the program or the firmware");
     }
     return QString::fromLatin1(cpb1_pc_error_text(st.error));
 }
@@ -385,6 +402,11 @@ void BleLink::endSession(const QString &why, bool normal)
 void BleLink::disconnectLink()
 {
     const State s = state();
+    if (m_retrying) {                    // «Отмена» во время паузы перед новой попыткой
+        m_retrying = false;
+        endSession(QString(), true);
+        return;
+    }
     if (s == Scanning) {
         stopScan();
         return;
@@ -437,6 +459,11 @@ BleLink::CodeResult BleLink::enterCode(const QString &typed, int *triesLeft)
     }
     if (r == CPB1_CODE_OK)
         emit codeAccepted(code);
+    if (r == CPB1_CODE_SENT) {
+        m_codeSent = true;
+        std::lock_guard<std::mutex> lk(m_mx);
+        m_stats.codeChecking = true;
+    }
     QMetaObject::invokeMethod(this, &BleLink::pump, Qt::QueuedConnection);   // ABORT(2) или очередь сообщений
     emit statsChanged();
     return CodeResult(r);
@@ -542,9 +569,63 @@ void BleLink::pump()
         setState(Ready);
     }
     if (st.state == CPB1_PC_ENDED && drop) {
+        if (retryAfterWrongCode())
+            return;
         const QString text = endText();
         endSession(text, text.isEmpty());
     }
+}
+
+// v2, client §7.2: неверный код — новое соединение с тем же устройством и новый
+// код с его экрана, всего kCodeAttempts. True: повтор запущен.
+bool BleLink::retryAfterWrongCode()
+{
+    cpb1_pc_status_t st;
+    {
+        std::lock_guard<std::mutex> pl(m_pcMx);
+        if (!m_pc)
+            return false;
+        cpb1_pc_status(m_pc, &st);
+    }
+    if (st.state != CPB1_PC_ENDED || st.error != CPB1_PC_E_WRONG_CODE || m_closing
+        || m_attempt >= kCodeAttempts || !m_radio)
+        return false;
+    {
+        std::lock_guard<std::mutex> pl(m_pcMx);
+        cpb1_pc_destroy(m_pc);       // стирает ключи
+        m_pc = nullptr;
+    }
+    ++m_attempt;
+    m_retrying = true;
+    m_codeAsked = false;
+    m_codeSent = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mx);
+        m_stats.codeChecking = false;
+        m_stats.codeOk = false;
+        m_stats.codeAttempt = m_attempt;
+        m_stats.codeTriesLeft = kCodeAttempts - m_attempt + 1;
+        m_stats.codeSecondsLeft = 0;
+    }
+    qInfo() << "[BleLink] wrong code: reconnecting, attempt" << m_attempt << "of" << kCodeAttempts;
+    m_radio->close();
+    setState(Connecting);
+    emit codeWrong(m_attempt);
+    emit statsChanged();
+    QTimer::singleShot(kRetryDelayMs, this, &BleLink::reopen);
+    return true;
+}
+
+void BleLink::reopen()
+{
+    if (!m_retrying)
+        return;
+    m_retrying = false;
+    if (state() != Connecting || !m_radio)
+        return;
+    m_connectStart = nowMs();
+    m_lastActivity.store(nowMs());
+    m_radio->open(m_chosen.handle);
 }
 
 void BleLink::updateStats()
@@ -562,7 +643,10 @@ void BleLink::updateStats()
         Stats &s = m_stats;
         s.codeOk = st.code_ok;
         s.devConfirmed = st.dev_confirmed;
-        s.codeTriesLeft = st.code_tries_left;
+        s.hsVersion = st.hs_version;
+        if (st.hs_version == 1)
+            s.codeTriesLeft = st.code_tries_left;
+        s.codeChecking = st.hs_version == 2 && m_codeSent && st.state != CPB1_PC_READY;
         if (st.device_name[0]) s.deviceName = QString::fromLatin1(st.device_name);
         s.deviceId = QString::fromLatin1(st.device_id);
         s.mtu = st.mtu;
@@ -570,8 +654,10 @@ void BleLink::updateStats()
         s.txProgress = st.tx_prog; s.txDone = st.tx_done; s.txTotal = st.tx_total;
         s.bytesTx = st.bytes_tx; s.bytesRx = st.bytes_rx;
         s.framesTx = st.frames_tx; s.framesRx = st.frames_rx;
-        if (m_codeAsked && st.state == CPB1_PC_CODE)
-            s.codeSecondsLeft = int(std::max<qint64>(0, CPB1_PC_T_CODE_MS - (t - m_codeStart)) / 1000);
+        if (m_codeAsked && st.state == CPB1_PC_CODE) {
+            const qint64 lim = st.hs_version == 2 ? CPB1_PC_T_CODE_MS : CPB1_PC_T_CODE1_MS;
+            s.codeSecondsLeft = int(std::max<qint64>(0, lim - (t - m_codeStart)) / 1000);
+        }
         const quint64 total = st.bytes_tx + st.bytes_rx;
         if (m_speed.empty() || t - m_speed.back().ms >= 250)
             m_speed.push_back({t, total});

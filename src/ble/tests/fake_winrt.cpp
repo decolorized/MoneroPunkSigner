@@ -208,12 +208,9 @@ void flush(const std::shared_ptr<LinkState> &s, unsigned g)
     }
     cpb1_status_t st;
     cpb1_dev_status(s->dev, &st);
-    if (st.state == CPB1_S_SAS && !s->sasDone) {
+    if (!s->sasDone && st.code[0]) {          // v2: the new code is on the screen right after connecting
         s->sasDone = true;
-        if (FILE *fp = fopen(g_sasFile.c_str(), "w")) { fputs(st.sas, fp); fclose(fp); }
-        cpb1_dev_user_answer(s->dev, !g_reject);
-        flush(s, g);
-        return;
+        if (FILE *fp = fopen(g_sasFile.c_str(), "w")) { fputs(st.code, fp); fclose(fp); }
     }
     if (cpb1_dev_drop_wanted(s->dev) && st.state != CPB1_S_IDLE) {
         cpb1_dev_disconnect(s->dev);
@@ -266,6 +263,12 @@ void Link::open(uint64_t address, const Uuid &, const Uuid &, const Uuid &, cons
         s->open = true;
         cpb1_dev_connect(s->dev, 185, 1000);
         cpb1_dev_subscribe(s->dev, true);
+        {
+            cpb1_status_t st;
+            cpb1_dev_status(s->dev, &st);       // v2: the new code on the screen
+            if (FILE *fp = fopen(g_sasFile.c_str(), "w")) { fputs(st.code, fp); fclose(fp); }
+            s->sasDone = true;
+        }
         uint8_t info[64];
         const size_t k = cpb1_info_value("ColdPunk 1A2B-3C4D", false, info, sizeof info);
         std::vector<uint8_t> v(info, info + k);

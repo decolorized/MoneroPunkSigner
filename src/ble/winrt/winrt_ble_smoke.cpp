@@ -4,8 +4,10 @@
 // Проверка родного Bluetooth LE Windows без Signer, с подробным журналом:
 //   winrt_ble_smoke.exe [адрес] [--wwr]
 // 1. 15 с поиска ColdPunk (или сразу адрес), соединение: MTU, INFO, подписка TX.
-// 2. Сессия CPB1 (C-ядро Signer): HELLO -> HELLO_R -> REVEAL; на экране
-//    устройства код — нажмите «Совпадает» и введите код здесь.
+// 2. Сессия CPB1 (C-ядро Signer), версия по INFO:
+//    2 (0.3.40+): введите здесь код с экрана устройства -> HELLO -> HELLO_R
+//      -> CONFIRM (код проверяет устройство);
+//    1 (0.3.39): HELLO -> HELLO_R -> REVEAL, код с экрана + «Совпадает».
 // 3. После READY — PING по протоколу 3 и «Отключить».
 // Каждый кадр печатается со временем от начала соединения: видно, на каком
 // шаге оборвалось (код 5 на устройстве = таймаут или обрыв до кода).
@@ -57,6 +59,7 @@ static const char *pcStateName(cpb1_pc_state_t s)
     switch (s) {
     case CPB1_PC_HELLO: return "HELLO (waiting for HELLO_R)";
     case CPB1_PC_CODE: return "CODE (device shows the code)";
+    case CPB1_PC_CONFIRM: return "CONFIRM (code accepted here, waiting for CONFIRMED)";
     case CPB1_PC_READY: return "READY";
     case CPB1_PC_ENDED: return "ENDED";
     }
@@ -238,7 +241,9 @@ int main(int argc, char **argv)
         if (st.state != lastState) {
             lastState = st.state;
             logf("session: %s", pcStateName(st.state));
-            if (st.state == CPB1_PC_CODE)
+            if (st.state == CPB1_PC_CODE && st.hs_version == 2)
+                logf(">>> TYPE THE 6-DIGIT CODE FROM THE DEVICE SCREEN HERE + Enter");
+            else if (st.state == CPB1_PC_CODE)
                 logf(">>> device \"%s\": press «Совпадает» there and TYPE THE 6-DIGIT CODE HERE + Enter", st.device_name);
             if (st.state == CPB1_PC_ENDED) {
                 logf("session ended: %s, reason %u", cpb1_pc_error_text(st.error), st.reason);
@@ -272,13 +277,13 @@ int main(int argc, char **argv)
         case Ev::Opened: {
             char name[40] = {0};
             uint16_t w0 = 0, imtu = 0;
-            uint8_t proto = 0;
-            const int r = cpb1_pc_info_parse(e.data.data(), e.data.size(), name, sizeof name, &w0, &imtu, &proto);
-            logf("opened: ATT MTU %d, INFO %zu B (%s): name \"%s\" W0 %u mtu %u proto %u", e.mtu, e.data.size(),
-                 r == CPB1_INFO_OK ? "ok" : r == CPB1_INFO_NEWER ? "NEWER VERSION" : "NOT CPB1", name, w0, imtu, proto);
+            uint8_t proto = 0, hs = 0;
+            const int r = cpb1_pc_info_parse(e.data.data(), e.data.size(), name, sizeof name, &w0, &imtu, &proto, &hs);
+            logf("opened: ATT MTU %d, INFO %zu B (%s): name \"%s\" handshake v%u W0 %u mtu %u proto %u", e.mtu, e.data.size(),
+                 r == CPB1_INFO_OK ? "ok" : r == CPB1_INFO_NEWER ? "NEWER VERSION" : "NOT CPB1", name, hs, w0, imtu, proto);
             if (r != CPB1_INFO_OK) { done = true; break; }
             const std::string chosen = advName.empty() ? std::string(name) : advName;
-            pc = cpb1_pc_create(nullptr, chosen.c_str(), "smoke test", uint16_t(e.mtu), nowMs());
+            pc = cpb1_pc_create(nullptr, hs, chosen.c_str(), "smoke test", uint16_t(e.mtu), nowMs());
             if (!pc) { logf("cpb1_pc_create failed"); done = true; break; }
             pump();
             break;
@@ -320,7 +325,8 @@ int main(int argc, char **argv)
             cpb1_pc_status_t st;
             cpb1_pc_status(pc, &st);
             logf("code: %s", r == CPB1_CODE_OK ? "correct" : r == CPB1_CODE_WRONG ? "WRONG" :
-                 r == CPB1_CODE_FAILED ? "wrong 3 times" : r == CPB1_CODE_FORMAT ? "need 6 digits" : "not now");
+                 r == CPB1_CODE_FAILED ? "wrong 3 times" : r == CPB1_CODE_FORMAT ? "need 6 digits" :
+                 r == CPB1_CODE_SENT ? "sent, the device checks it" : "not now");
             if (r == CPB1_CODE_OK && !st.dev_confirmed)
                 logf("now press «Совпадает» on the device");
             pump();

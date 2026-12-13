@@ -2,13 +2,18 @@
 // SPDX-FileCopyrightText: The Feather Wallet Project
 //
 // BleLink — линк CPB1 по Bluetooth LE с ColdPunk (ColdPunk
-// tools/docs/ble_link.md v1.3, ble_client.md v1.1).
+// tools/docs/ble_link.md v2.0, ble_client.md v2.0).
 //
 // Один на всё приложение (instance()), живёт в UI-потоке: радио (BleRadio)
 // требует цикла событий Qt. Поиск -> выбор имени -> соединение без
-// сопряжения -> HELLO/HELLO_R/REVEAL -> пользователь ВВОДИТ 6 цифр с экрана
-// устройства (свой код ПК не показывает до верного ввода, 3 попытки, §8.4) и
-// нажимает «Совпадает» на устройстве -> READY. Дальше сессия живёт до
+// сопряжения -> INFO (версия рукопожатия) ->
+//   версия 2 (0.3.40+): пользователь ВВОДИТ 6 цифр с экрана устройства ->
+//     HELLO/HELLO_R/CONFIRM (PAKE, код проверяет устройство) -> READY.
+//     Неверный код рвёт соединение; BleLink сам переподключается к тому же
+//     устройству и снова спрашивает НОВЫЙ код, всего 3 попытки (client §7.2);
+//   версия 1 (0.3.39): HELLO/HELLO_R/REVEAL -> ввод кода (3 попытки) и
+//     «Совпадает» на устройстве -> READY.
+// Дальше сессия живёт до
 // «Отключить», обрыва или 9 минут без действий (T_IDLE_CLOSE); любые операции
 // протокола 3 (HidOperation, мастер) идут через BleTransport поверх неё.
 //
@@ -47,7 +52,8 @@ public:
         Idle = 0,       // радио не занято
         Scanning,       // поиск, список устройств обновляется
         Connecting,     // соединение, INFO, подписка TX, HELLO -> HELLO_R
-        Code,           // ввести код с экрана устройства + «Совпадает» на устройстве
+        Code,           // ввести код с экрана устройства (v2: затем проверка кода;
+                        // v1: затем «Совпадает» на устройстве)
         Ready,          // сессия подтверждена, канал зашифрован
         Lost,           // обрыв / ошибка / сессия закрыта (lastError())
     };
@@ -63,10 +69,13 @@ public:
 
     struct Stats {
         State   state = Idle;
-        QString code;                 // «791 840», только после верного ввода
+        int     hsVersion = 0;        // версия рукопожатия из INFO (1 / 2)
+        QString code;                 // v1: «791 840», только после верного ввода
         bool    codeOk = false;
-        bool    devConfirmed = false; // на устройстве нажали «Совпадает»
-        int     codeTriesLeft = 3;
+        bool    codeChecking = false; // v2: код отправлен, устройство проверяет
+        bool    devConfirmed = false; // v1: на устройстве нажали «Совпадает»
+        int     codeTriesLeft = 3;    // v1: попытки ввода; v2: оставшиеся соединения
+        int     codeAttempt = 1;      // v2: номер попытки (соединения) 1..3
         int     codeSecondsLeft = 0;  // до T_CODE
         QString deviceName, deviceId; // из HELLO_R / CONFIRMED
         int     mtu = 23;
@@ -93,7 +102,8 @@ public:
     void disconnectLink();
 
     // Код с экрана устройства (§8.4). Пробелы и прочее игнорируются.
-    enum CodeResult { CodeOk = 0, CodeWrong, CodeFailed, CodeFormat, CodeNotNow };
+    // v2: CodeSent — код ушёл на проверку (дальше Ready или codeWrong()).
+    enum CodeResult { CodeOk = 0, CodeWrong, CodeFailed, CodeFormat, CodeNotNow, CodeSent };
     CodeResult enterCode(const QString &typed, int *triesLeft = nullptr);
 
     State   state() const { return State(m_state.load()); }
@@ -114,12 +124,16 @@ public:
     static constexpr int kConnectTimeoutMs = 15000;       // T_CONNECT
     static constexpr int kIdleCloseMs = 9 * 60 * 1000;    // T_IDLE_CLOSE
     static constexpr int kDeviceGoneMs = 10000;           // строка списка без рекламы
+    static constexpr int kCodeAttempts = 3;               // v2: соединений с неверным кодом (client §7.2)
+    static constexpr int kRetryDelayMs = 1500;            // v2: пауза перед новым соединением
 
 signals:
     void stateChanged(int state);
     void devicesChanged();
     void codeRequested();
     void codeAccepted(const QString &code);
+    // v2: код неверный, идёт новое соединение; attempt — номер следующей попытки (2..3).
+    void codeWrong(int attempt);
     void statsChanged();
     void linkLost(const QString &reason);
     void scanProblem(const QString &text);
@@ -139,6 +153,8 @@ private:
     void onOpened(int mtu, const QByteArray &info);
     void onFrame(const QByteArray &frame);
     void onRadioClosed(const QString &why);
+    bool retryAfterWrongCode();
+    void reopen();
     void updateStats();
     void markDuplicates();
     QString endText() const;
@@ -154,6 +170,9 @@ private:
     bool    m_closing = false;        // наш «Отключить»: ждём, пока уйдут кадры
     qint64  m_closeDeadline = 0;
     bool    m_codeAsked = false;
+    bool    m_codeSent = false;       // v2: HELLO с кодом ушёл
+    int     m_attempt = 1;            // v2: попытка (соединение) 1..kCodeAttempts
+    bool    m_retrying = false;       // v2: разрыв после неверного кода, ждём нового соединения
 
     mutable std::mutex m_pcMx;        // ядро (UI-поток и поток операции)
     ::cpb1_pc *m_pc = nullptr;

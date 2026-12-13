@@ -150,6 +150,12 @@ BleConnectDialog::BleConnectDialog(QWidget *parent)
     connect(link, &BleLink::stateChanged, this, &BleConnectDialog::onStateChanged);
     connect(link, &BleLink::devicesChanged, this, &BleConnectDialog::onDevicesChanged);
     connect(link, &BleLink::statsChanged, this, &BleConnectDialog::refresh);
+    connect(link, &BleLink::codeWrong, this, [this](int attempt) {   // v2: новое соединение, новый код
+        m_codeNote = tr("Wrong code. Type the new code from the device screen (try %1 of %2).")
+                         .arg(attempt).arg(BleLink::kCodeAttempts);
+        m_codeEdit->clear();
+        onStateChanged(BleLink::instance()->state());
+    });
     connect(link, &BleLink::scanProblem, this, [this](const QString &t) {
         if (!t.isEmpty())
             m_status->setText(tr("Bluetooth: %1").arg(t));
@@ -260,6 +266,7 @@ void BleConnectDialog::onCodeEntered()
     int left = 0;
     switch (link->enterCode(m_codeEdit->text(), &left)) {
     case BleLink::CodeOk:
+    case BleLink::CodeSent:
         m_codeNote.clear();
         m_codeEdit->clear();
         break;
@@ -311,12 +318,16 @@ void BleConnectDialog::onStateChanged(int state)
     case BleLink::Connecting:
         m_title->setText(tr("Connecting to %1…").arg(name));
         m_code->clear();
-        m_codeText->clear();
+        m_codeText->setText(m_codeNote);     // v2: «Код неверный…» на время переподключения
         m_status->clear();
         break;
     case BleLink::Code:
         m_title->setText(tr("Pairing code — %1 · this program: %2").arg(name, m_programName));
-        if (!s.codeOk) {
+        if (s.hsVersion == 2 && s.codeChecking) {
+            m_codeRow->hide();
+            m_code->clear();
+            m_codeText->setText(tr("Checking the code…"));
+        } else if (!s.codeOk) {
             m_code->clear();
             const bool wasHidden = m_codeRow->isHidden();
             m_codeRow->show();
@@ -334,7 +345,7 @@ void BleConnectDialog::onStateChanged(int state)
             m_code->setText(link->code());
             m_codeText->setText(tr("✓ Code is correct. Press «Совпадает» on the device."));
         }
-        m_status->setText(tr("%n second(s) left", nullptr, s.codeSecondsLeft));
+        m_status->setText(s.codeChecking ? QString() : tr("%n second(s) left", nullptr, s.codeSecondsLeft));
         break;
     case BleLink::Ready:
         m_title->setText(tr("Connected: ColdPunk %1").arg(s.deviceId.isEmpty() ? name : s.deviceId));

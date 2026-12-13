@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # feather_cpb1 — C-ядро Bluetooth-линка CPB1 (роль ПК): кадры, кредиты,
-# записи, сессия с кодом, вводимым на ПК, SEALED, протокол 3 внутри.
-# ColdPunk tools/docs/ble_link.md v1.3, ble_client.md v1.1.
+# записи, сессия с кодом, вводимым на ПК (v2: PAKE, код проверяет
+# устройство; v1: SAS), SEALED, протокол 3 внутри.
+# ColdPunk tools/docs/ble_link.md v2.0, ble_client.md v2.0.
 #
 #   cpb1_pc.c/.h         — роль ПК (порт tools/ble_link/cpb1_client.py)
-#   tests/device/        — копия устройства из прошивки 0.3.39 (только тест):
+#   tests/device/        — копия устройства из прошивки 0.3.40 (только тест):
 #                          cpb1.h, cpb1_link.c без изменений; link.h, link_stub.c —
 #                          замена протокола 3 прошивки (только сборка LOG)
 #
