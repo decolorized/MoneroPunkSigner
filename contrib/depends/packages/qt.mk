@@ -48,7 +48,7 @@ $(package)_extra_sources += $($(package)_qtwayland_file_name)
 # BlueZ backend without libbluetooth: Qt's own code does not use it (only the
 # configure tests and the classic-SDP tool sdpscanner do), see preprocess.
 $(package)_qtconnectivity_file_name=qtconnectivity-$($(package)_suffix)
-$(package)_qtconnectivity_sha256_hash=@QTCONNECTIVITY_SHA256@
+$(package)_qtconnectivity_sha256_hash=2105289ea414b46ed5fa53ba8782230045b9e47cc8156b5940c9e31e3980e591
 ifneq ($(host_os),mingw32)
 $(package)_extra_sources += $($(package)_qtconnectivity_file_name)
 $(package)_qtconnectivity_fetch = && $(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtconnectivity_file_name),$($(package)_qtconnectivity_file_name),$($(package)_qtconnectivity_sha256_hash))
