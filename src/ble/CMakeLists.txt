@@ -83,9 +83,11 @@ if (CPB1_BUILD_TESTS)
 
     if (WIN32)
         # Проверка родного Bluetooth на настоящем Windows без Signer:
-        # winrt_ble_smoke.exe [адрес] — поиск, соединение, MTU, INFO.
+        # winrt_ble_smoke.exe [адрес] [--wwr] — поиск, соединение, сессия CPB1 до
+        # кода и PING, журнал каждого кадра со временем.
         add_executable(winrt_ble_smoke winrt/winrt_ble_smoke.cpp winrt/WinRtBle.cpp)
         target_compile_features(winrt_ble_smoke PRIVATE cxx_std_17)
+        target_link_libraries(winrt_ble_smoke PRIVATE feather_cpb1)
     else()
         # WinRtBleRadio + BleLink против устройства прошивки за подделкой ядра
         # winrt_ble (tests/fake_winrt.cpp) — логика радио без Windows.
