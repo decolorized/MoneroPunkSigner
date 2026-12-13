@@ -1,4 +1,5 @@
-// CPA1 PC endpoint (ColdPunk tools/docs/audio_link.md §7-§11, v4.3).
+// CPA1 PC endpoint (ColdPunk tools/docs/audio_link.md §7-§11, v5.0: handshake
+// v2 with PAKE and the v1 probe, §10.4; v1 kept for firmware 0.3.38-0.3.39).
 // A C port of tools/audio_link/cpa1_proto.py, role "pc" (TxStream, RxStream,
 // Session, Endpoint), with the PC rules of cpa1_courier.py (HELLO_R checks,
 // profile cap from HELLO_R, turn loop, answer search). The stream / ACK /
@@ -16,11 +17,14 @@
 #include "crypto/aead_chacha.h"
 #include "crypto/hash.h"
 #include "crypto/memzero.h"
+#include "crypto/pake.h"
 #include "crypto/x25519.h"
 
 #define REC_HELLO     1
 #define REC_HELLO_R   2
-#define REC_REVEAL    3
+#define REC_REVEAL    3           // v1; v2: CONFIRM (tag_pc)
+#define REC_CONFIRM   3
+#define HELLO2_MAX    (55 + CPA1_PC_NAME_MAX)
 #define REC_ABORT     4
 #define REC_SEALED    0x10
 #define IN_CONFIRMED  1
@@ -55,9 +59,13 @@ typedef struct { uint32_t a, b, shown, acked; } txrec_t;
 typedef struct { uint16_t idx; uint8_t len; bool used; uint8_t data[CPA1_DATA_PAYLOAD]; } rxslot_t;
 typedef struct { uint8_t* p; uint32_t n; } msg_t;
 
-typedef enum { SS_WAIT_HELLO_R, SS_WAIT_CONFIRM, SS_CONFIRMED, SS_ABORTED, SS_CLOSED } sstate_t;
+typedef enum { SS_WAIT_HELLO_R, SS_WAIT_CONFIRM, SS_CONFIRMED, SS_ABORTED, SS_CLOSED,
+               SS_NEED_CODE,   // v2: waiting for the user's code, nothing on the air
+               SS_ABORT9       // v2: wrong tag_dev, ABORT(9) being delivered (§10.4)
+} sstate_t;
 // SS_CONFIRMED = the device's CONFIRMED is open (wire rules: ACK tags, plain
-// records ignored). Protocol 3 may run only when the code was typed too (v4.4).
+// records ignored). Protocol 3 may run only when the code is right too
+// (v1: typed correctly; v2: tag_dev verified).
 #define PC_READY(p) ((p)->ss == SS_CONFIRMED && (p)->code_ok)
 
 struct cpa1_pc {
@@ -109,7 +117,17 @@ struct cpa1_pc {
     // ---- session
     sstate_t ss;
     uint8_t  abort_reason;
-    uint8_t  sk[32], pk[32], nonce[16], cmt[32];
+    uint8_t  hs;                      // handshake of the HELLO on the air: 1 (probe / v1), 2
+    uint8_t  hs_dev;                  // device: 0 unknown, 1 (0.3.38-39), 2 (0.3.40+)
+    bool     v2_only;                 // cpa1_pc_create_v2: no probe was sent
+    uint8_t  sk[32], pk[32], nonce[16], cmt[32];   // v2: sk = y_pc, pk = Y_pc, nonce = nonce_pc
+    uint8_t  hello[HELLO2_MAX];       // v2: HELLO body, for th
+    uint8_t  hello_len;
+    bool     code_wrong;              // v2: the last try was wrong
+    uint8_t  cancel;                  // v2: reason + 1 of a cancel while CONFIRM is on the air
+    unsigned cancel_turns;
+    uint32_t confirm_at;              // v2: stream offset of the CONFIRM record
+    unsigned abort9_tries;
     uint8_t  k_tx[32], k_rx[32], a_tx[32], a_rx[32];
     bool     keys;
     uint64_t ctr_tx, ctr_rx;
@@ -159,6 +177,7 @@ static void wipe_session(cpa1_pc_t* p) {
     mw_memzero(p->sk, sizeof p->sk); mw_memzero(p->k_tx, sizeof p->k_tx);
     mw_memzero(p->k_rx, sizeof p->k_rx); mw_memzero(p->a_tx, sizeof p->a_tx);
     mw_memzero(p->a_rx, sizeof p->a_rx); mw_memzero(p->nonce, sizeof p->nonce);
+    mw_memzero(p->hello, sizeof p->hello);
     p->keys = false;
 }
 
@@ -440,6 +459,51 @@ static bool derive(cpa1_pc_t* p, const uint8_t pk_dev[32], const uint8_t n_dev[1
     return true;
 }
 
+// v2 (§10.3): keys from the PAKE and both handshake bodies. hr = HELLO_R body
+// (68 bytes). Returns 1 = tag_dev right, 0 = wrong code, -1 = zero share (ABORT 6).
+// tag_pc goes to `tag_pc` only when tag_dev is right.
+static int derive2(cpa1_pc_t* p, const uint8_t* hr, uint8_t tag_pc[16]) {
+    uint8_t isk[32], th[32], prk[32], tag[16], lid[4];
+    const uint8_t* sid = p->hello + 2;                 // link_id | nonce_pc
+    if (!mw_pake_isk(isk, p->sk, hr + 2, p->pk, hr + 2, sid, 20)) { mw_memzero(isk, sizeof isk); return -1; }
+    mw_sha256_ctx c;
+    mw_sha256_init(&c);
+    mw_sha256_update(&c, (const uint8_t*)"ColdPunk-audio-v2", 17);
+    put32(lid, p->link_id);
+    mw_sha256_update(&c, lid, 4);
+    mw_sha256_update(&c, p->hello, p->hello_len);
+    mw_sha256_update(&c, hr, 52);                     // HELLO_R without tag_dev
+    mw_sha256_final(&c, th);
+    mw_hkdf_extract(prk, th, 32, isk, 32);
+    hkdf_expand_str(tag, 16, prk, "cpa2 confirm dev");
+    int ok = mw_ct_equal(tag, hr + 52, 16) ? 1 : 0;
+    if (ok) {
+        hkdf_expand_str(p->k_tx, 32, prk, "cpa2 key pc->dev");
+        hkdf_expand_str(p->k_rx, 32, prk, "cpa2 key dev->pc");
+        hkdf_expand_str(p->a_tx, 32, prk, "cpa2 ack pc->dev");
+        hkdf_expand_str(p->a_rx, 32, prk, "cpa2 ack dev->pc");
+        hkdf_expand_str(tag_pc, 16, prk, "cpa2 confirm pc");
+        p->keys = true;
+    }
+    mw_memzero(isk, sizeof isk); mw_memzero(prk, sizeof prk); mw_memzero(th, sizeof th);
+    mw_memzero(tag, sizeof tag); mw_memzero(&c, sizeof c);
+    return ok;
+}
+
+// v2: the try ended without a session (wrong code, ABORT(9) delivered or
+// given up). Ask again, or stop after N_FAIL (§10.4).
+// The code is asked only now: the device shows its new code once it has the ABORT.
+static void to_need_code(cpa1_pc_t* p) {
+    wipe_session(p);
+    if (p->code_bad >= CPA1_PC_CODE_TRIES) {
+        p->code_failed = true;
+        p->ss = SS_ABORTED;
+        p->abort_reason = CPA1_E_CODE;
+        return;
+    }
+    p->ss = SS_NEED_CODE;
+}
+
 // Opens a SEALED body in place. Returns the inner length, or -1 (session closed).
 static long open_sealed(cpa1_pc_t* p, uint8_t* b, uint32_t n, uint8_t** inner) {
     if (n < 8 + MW_AEAD_TAG_LEN + 1) { close_session(p, 6); return -1; }
@@ -471,12 +535,60 @@ static void flush_outq(cpa1_pc_t* p) {
 }
 
 static void session_feed(cpa1_pc_t* p, uint8_t t, uint8_t* b, uint32_t n) {
-    if (p->ss == SS_ABORTED || p->ss == SS_CLOSED) return;
+    if (p->ss == SS_ABORTED || p->ss == SS_CLOSED || p->ss == SS_NEED_CODE || p->ss == SS_ABORT9) return;
     if (p->ss == SS_CONFIRMED && t != REC_SEALED) return;          // §10.4: plaintext ignored
-    if (t == REC_ABORT) { p->ss = SS_ABORTED; p->abort_reason = n ? b[0] : 0; wipe_session(p); return; }
+    if (t == REC_ABORT) {
+        uint8_t why = n ? b[0] : 0;
+        if (p->hs == 1 && p->ss == SS_WAIT_HELLO_R && why == 3 && !p->hs_dev) {
+            // §10.4: firmware 0.3.40 refuses the v1 probe. No try spent: ask the code.
+            p->hs_dev = 2;
+            wipe_session(p);
+            p->ss = SS_NEED_CODE;
+            return;
+        }
+        if (p->hs == 2 && p->ss == SS_WAIT_CONFIRM && why == CPA1_E_CODE) {
+            // the device did not accept tag_pc: it changed its code (§10.2)
+            p->code_bad++;
+            p->code_wrong = true;
+            to_need_code(p);
+            return;
+        }
+        p->ss = SS_ABORTED; p->abort_reason = why; wipe_session(p);
+        return;
+    }
+    if (t == REC_HELLO_R && p->ss == SS_WAIT_HELLO_R && p->hs == 2) {
+        if (n != 68) { abort_session(p, 7); return; }
+        if (b[0] != 2 || b[51] != 3) { abort_session(p, 3); return; }
+        p->dev_max = b[50] > CPA1_MAX_PROFILE ? CPA1_MAX_PROFILE : b[50];
+        uint8_t tag_pc[16];
+        int r = derive2(p, b, tag_pc);
+        if (r < 0) { abort_session(p, 6); return; }
+        if (r == 0) {
+            // §10.4: wrong code. ABORT(9), and NO CONFIRM (it would test the guess for a
+            // man in the middle). Delivered by repeating the burst until acknowledged.
+            uint8_t why = CPA1_E_CODE;
+            tx_record(p, REC_ABORT, &why, 1);
+            wipe_session(p);
+            p->code_bad++;
+            p->code_wrong = true;
+            p->ss = SS_ABORT9;
+            p->abort9_tries = 0;
+            return;
+        }
+        mw_memzero(p->sk, sizeof p->sk);              // y_pc: not needed any more
+        p->confirm_at = p->tlen;
+        tx_record(p, REC_CONFIRM, tag_pc, sizeof tag_pc);
+        mw_memzero(tag_pc, sizeof tag_pc);
+        p->code_ok = true;
+        p->code_wrong = false;
+        p->ss = SS_WAIT_CONFIRM;
+        if (p->data_prof > p->dev_max) p->data_prof = p->dev_max;
+        return;
+    }
     if (t == REC_HELLO_R && p->ss == SS_WAIT_HELLO_R) {
         if (n < 52) { abort_session(p, 7); return; }
         if (b[0] != 1 || b[51] != 3) { abort_session(p, 3); return; }   // CPA1 v1, protocol 3
+        p->hs_dev = 1;                                  // firmware 0.3.38-0.3.39 (§10.7)
         p->dev_max = b[50] > CPA1_MAX_PROFILE ? CPA1_MAX_PROFILE : b[50];
         uint8_t rv[48];
         memcpy(rv, p->pk, 32); memcpy(rv + 32, p->nonce, 16);
@@ -491,7 +603,15 @@ static void session_feed(cpa1_pc_t* p, uint8_t t, uint8_t* b, uint32_t n) {
         long il = open_sealed(p, b, n, &in);
         if (il < 0) return;
         if (il < 1 || in[0] != IN_CONFIRMED) { close_session(p, 7); return; }
+        mw_memzero(in, (size_t)il);
         p->ss = SS_CONFIRMED;
+        if (p->hs == 2) p->code_bad = 0;
+        if (p->cancel) {                                // cancelled while CONFIRM was out
+            uint8_t why = (uint8_t)(p->cancel - 1);
+            p->cancel = 0;
+            cpa1_pc_close(p, why);
+            return;
+        }
         mw_memzero(p->sk, sizeof p->sk);                // the ephemeral secret is no longer needed
         if (p->code_ok) flush_outq(p);                  // v4.4: else held until the code is typed
         return;
@@ -765,8 +885,121 @@ static void link_init(cpa1_pc_t* p, uint32_t link_id) {
     p->ss = SS_WAIT_HELLO_R;
 }
 
-cpa1_pc_t* cpa1_pc_create_ex(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
-                             uint32_t link_id) {
+static size_t clean_name(cpa1_pc_t* p, const char* name) {
+    size_t nl = 0;
+    if (name) {
+        for (; name[nl] && nl < CPA1_PC_NAME_MAX; ++nl) {
+            char ch = name[nl];
+            p->name[nl] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+        }
+    }
+    p->name[nl] = '\0';
+    return nl;
+}
+
+// 6 digits of `typed` (spaces, dashes and the like dropped) -> out. False:
+// not exactly 6 digits.
+static bool take_code(const char* typed, char out[MW_PAKE_CODE_LEN + 1]) {
+    unsigned nd = 0;
+    for (const char* c = typed ? typed : ""; *c; ++c) {
+        if (*c < '0' || *c > '9') continue;
+        if (nd == MW_PAKE_CODE_LEN) { nd = MW_PAKE_CODE_LEN + 1; break; }
+        out[nd++] = *c;
+    }
+    out[nd <= MW_PAKE_CODE_LEN ? nd : MW_PAKE_CODE_LEN] = 0;
+    if (nd != MW_PAKE_CODE_LEN) { mw_memzero(out, MW_PAKE_CODE_LEN + 1); return false; }
+    return true;
+}
+
+// A new link_id on the same cpa1_pc_t (§10.4: each v2 try). Keeps the
+// volume and the handshake ladder at which the device heard us.
+static bool link_restart(cpa1_pc_t* p, uint32_t link_id) {
+    uint32_t old = p->link_id;
+    while (!link_id || link_id == old) {
+        uint8_t r[4];
+        if (!prandom(p, r, 4)) return false;
+        link_id = get32(r);
+    }
+    float level = p->level;
+    uint8_t cap = p->hs_cap;
+    wipe_session(p);
+    mw_memzero(p->tbuf, TX_CAP);
+    mw_memzero(p->obuf, RX_CAP + 1);
+    p->tbase = p->tlen = p->tcut = 0;
+    memset(p->pend, 0, sizeof p->pend); p->npend = 0; p->next_idx = 0;
+    memset(p->recs, 0, sizeof p->recs); p->nrec = 0;
+    p->ne = 0; mw_memzero(p->ooo, sizeof p->ooo); p->olen = 0;
+    p->seq = 0;
+    p->tx_mask_id = 0;
+    memset(p->tx_mask_ok, 0, sizeof p->tx_mask_ok);
+    memset(p->rx_mask_ptr, 0, sizeof p->rx_mask_ptr);
+    p->heard_any = p->sent_any = p->peer_tagged = false;
+    p->miss = p->consec_to = 0;
+    p->have_meas = false;
+    p->prop_id = 0; p->vol_req = 0; p->heard_bad = 0;
+    p->clean = p->hold = 0; p->vol_useless = false; p->last_req = 0; p->last_snr = 0;
+    p->peer_busy = p->peer_more = p->retx = p->closing = false;
+    p->end_out = 0;
+    p->ctr_tx = p->ctr_rx = 0;
+    p->lost_count = 0; p->hs_extra = 0; p->prog_valid = false;
+    link_init(p, link_id);
+    p->level = level;
+    p->hs_cap = cap;
+    if (p->data_prof > cap) p->data_prof = cap;
+    if (p->ctrl_prof > CTRL_FOR_DATA[cap]) p->ctrl_prof = CTRL_FOR_DATA[cap];
+    return true;
+}
+
+// HELLO v1 (§10.7): the probe, and the whole v1 handshake on old firmware.
+static bool start_v1(cpa1_pc_t* p) {
+    p->hs = 1;
+    if (!prandom(p, p->sk, 32) || !prandom(p, p->nonce, 16)) return false;
+    mw_x25519_base(p->pk, p->sk);
+    commit_hash(p->pk, p->nonce, p->cmt);
+    size_t nl = strlen(p->name);
+    uint8_t hello[39 + CPA1_PC_NAME_MAX];
+    hello[0] = 1; hello[1] = 0;
+    put32(hello + 2, p->link_id);
+    memcpy(hello + 6, p->cmt, 32);
+    hello[38] = (uint8_t)nl;
+    memcpy(hello + 39, p->name, nl);
+    return tx_record(p, REC_HELLO, hello, 39 + nl);
+}
+
+// HELLO v2 (§10.2): 2 | 0 | link_id | nonce_pc | Y_pc | m | name, Y_pc from the code.
+// The link_id is set already (create or link_restart).
+static bool hello_v2(cpa1_pc_t* p, const char code[MW_PAKE_CODE_LEN + 1]) {
+    p->hs = 2;
+    p->hs_dev = 2;
+    if (!prandom(p, p->nonce, 16) || !prandom(p, p->sk, 32)) return false;
+    size_t nl = strlen(p->name);
+    uint8_t* h = p->hello;
+    h[0] = 2; h[1] = 0;
+    put32(h + 2, p->link_id);
+    memcpy(h + 6, p->nonce, 16);
+    uint8_t g[32];
+    mw_pake_generator(g, code, "cpa2", h + 2, 20);
+    bool ok = mw_pake_share(p->pk, p->sk, g);
+    mw_memzero(g, sizeof g);
+    if (!ok) return false;
+    memcpy(h + 22, p->pk, 32);
+    h[54] = (uint8_t)nl;
+    memcpy(h + 55, p->name, nl);
+    p->hello_len = (uint8_t)(55 + nl);
+    return tx_record(p, REC_HELLO, h, p->hello_len);
+}
+
+// A v2 try on a new link_id (from SS_NEED_CODE).
+static void start_v2(cpa1_pc_t* p, const char code[MW_PAKE_CODE_LEN + 1]) {
+    if (!link_restart(p, 0) || !hello_v2(p, code)) {
+        wipe_session(p);
+        p->ss = SS_ABORTED; p->abort_reason = 6;      // no randomness: nothing usable
+        return;
+    }
+    p->ss = SS_WAIT_HELLO_R;
+}
+
+static cpa1_pc_t* pc_alloc(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name) {
     cpa1_pc_port_t pt;
     memset(&pt, 0, sizeof pt);
     if (port) pt = *port;
@@ -785,32 +1018,38 @@ cpa1_pc_t* cpa1_pc_create_ex(const cpa1_pc_port_t* port, unsigned max_vol_pct, c
     memset(p->tbuf, 0, TX_CAP);
     memset(p->obuf, 0, RX_CAP + 1);
     p->rx.blk_data = p->rx_data;
+    clean_name(p, name);
+    return p;
+}
 
-    while (!link_id) {
+static bool first_link_id(cpa1_pc_t* p, uint32_t* link_id) {
+    while (!*link_id) {
         uint8_t r[4];
-        if (!prandom(p, r, 4)) { cpa1_pc_destroy(p); return NULL; }
-        link_id = get32(r);
+        if (!prandom(p, r, 4)) return false;
+        *link_id = get32(r);
     }
-    link_init(p, link_id);
-    if (!prandom(p, p->sk, 32) || !prandom(p, p->nonce, 16)) { cpa1_pc_destroy(p); return NULL; }
-    mw_x25519_base(p->pk, p->sk);
-    commit_hash(p->pk, p->nonce, p->cmt);
+    link_init(p, *link_id);
+    return true;
+}
 
-    size_t nl = 0;
-    if (name) {
-        for (; name[nl] && nl < CPA1_PC_NAME_MAX; ++nl) {
-            char ch = name[nl];
-            p->name[nl] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
-        }
-    }
-    p->name[nl] = '\0';
-    uint8_t hello[39 + CPA1_PC_NAME_MAX];
-    hello[0] = 1; hello[1] = 0;
-    put32(hello + 2, p->link_id);
-    memcpy(hello + 6, p->cmt, 32);
-    hello[38] = (uint8_t)nl;
-    memcpy(hello + 39, p->name, nl);
-    tx_record(p, REC_HELLO, hello, 39 + nl);
+cpa1_pc_t* cpa1_pc_create_ex(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
+                             uint32_t link_id) {
+    cpa1_pc_t* p = pc_alloc(port, max_vol_pct, name);
+    if (!p) return NULL;
+    if (!first_link_id(p, &link_id) || !start_v1(p)) { cpa1_pc_destroy(p); return NULL; }
+    return p;
+}
+
+cpa1_pc_t* cpa1_pc_create_v2(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
+                             uint32_t link_id, const char* code) {
+    char c[MW_PAKE_CODE_LEN + 1];
+    if (!take_code(code, c)) return NULL;
+    cpa1_pc_t* p = pc_alloc(port, max_vol_pct, name);
+    if (!p) { mw_memzero(c, sizeof c); return NULL; }
+    p->v2_only = true;
+    bool ok = first_link_id(p, &link_id) && hello_v2(p, c);
+    mw_memzero(c, sizeof c);
+    if (!ok) { cpa1_pc_destroy(p); return NULL; }
     return p;
 }
 
@@ -866,18 +1105,21 @@ size_t cpa1_pc_recv(cpa1_pc_t* p, uint8_t* out, size_t cap) {
 }
 
 cpa1_code_res_t cpa1_pc_enter_code(cpa1_pc_t* p, const char* typed) {
-    if (!p->keys || p->code_ok || p->lost || (p->ss != SS_WAIT_CONFIRM && p->ss != SS_CONFIRMED))
-        return CPA1_CODE_NOT_NOW;
-    char d[6];
-    unsigned nd = 0;
-    for (const char* c = typed ? typed : ""; *c; ++c) {
-        if (*c < '0' || *c > '9') continue;           // spaces, dashes: ignored (§7 of ble_client)
-        if (nd == sizeof d) { nd = sizeof d + 1; break; }
-        d[nd++] = *c;
+    if (p->lost) return CPA1_CODE_NOT_NOW;
+    char d[MW_PAKE_CODE_LEN + 1];
+    if (p->ss == SS_NEED_CODE) {
+        // v2 (§10.4): anything but 6 digits - ask again, send nothing
+        if (!take_code(typed, d)) return CPA1_CODE_FORMAT;
+        start_v2(p, d);
+        mw_memzero(d, sizeof d);
+        return p->ss == SS_ABORTED ? CPA1_CODE_NOT_NOW : CPA1_CODE_CHECKING;
     }
-    if (nd != sizeof d) { mw_memzero(d, sizeof d); return CPA1_CODE_FORMAT; }
+    // v1 (§10.7): compare with the SAS of this session
+    if (p->hs != 1 || !p->keys || p->code_ok || (p->ss != SS_WAIT_CONFIRM && p->ss != SS_CONFIRMED))
+        return CPA1_CODE_NOT_NOW;
+    if (!take_code(typed, d)) return CPA1_CODE_FORMAT;
     uint8_t diff = 0;                                 // constant time
-    for (unsigned i = 0; i < sizeof d; ++i) diff |= (uint8_t)(d[i] ^ p->sas[i]);
+    for (unsigned i = 0; i < MW_PAKE_CODE_LEN; ++i) diff |= (uint8_t)(d[i] ^ p->sas[i]);
     mw_memzero(d, sizeof d);
     if (diff == 0) {
         p->code_ok = true;
@@ -886,7 +1128,7 @@ cpa1_code_res_t cpa1_pc_enter_code(cpa1_pc_t* p, const char* typed) {
         return CPA1_CODE_OK;
     }
     if (++p->code_bad < CPA1_PC_CODE_TRIES) return CPA1_CODE_WRONG;
-    // §10.1: after 3 wrong codes in a row - ABORT(2). Once the device has sent
+    // §10.7: after 3 wrong codes in a row - ABORT(2). Once the device has sent
     // CONFIRMED it ignores plain records, so the session is closed sealed then.
     p->code_failed = true;
     cpa1_pc_close(p, 2);
@@ -900,9 +1142,26 @@ void cpa1_pc_close(cpa1_pc_t* p, uint8_t reason) {
         p->closing = true;
         p->abort_reason = reason;      // keys stay until the CLOSE burst is built
         p->end_out = 1;
+    } else if (p->ss == SS_WAIT_CONFIRM && p->hs == 2 && p->tcut > p->confirm_at) {
+        // v2: CONFIRM is on the air, the device takes it before anything after it
+        // and then ignores a plain ABORT (§10.4). So wait for CONFIRMED and close
+        // it sealed; no SEALED before CONFIRMED. Ends within CPA1_PC_ABORT_TRIES turns.
+        if (!p->cancel) { p->cancel = (uint8_t)(reason + 1); p->cancel_turns = 0; }
     } else if (p->ss == SS_WAIT_HELLO_R || p->ss == SS_WAIT_CONFIRM) {
+        if (p->ss == SS_WAIT_CONFIRM && p->hs == 2) {
+            // v2, CONFIRM not sent yet: take it back, the device gets only the ABORT
+            mw_memzero(p->tbuf + (p->confirm_at - p->tbase), p->tlen - p->confirm_at);
+            p->tlen = p->confirm_at;
+            if (p->nrec && p->recs[p->nrec - 1].a == p->confirm_at) p->nrec--;
+        }
         abort_session(p, reason);      // before CONFIRMED: plain ABORT (§10.2)
         p->end_out = 1;
+    } else if (p->ss == SS_ABORT9) {
+        // ABORT(9) is queued already: one more burst carries it, no other record
+        p->ss = SS_ABORTED; p->abort_reason = reason;
+        p->end_out = tx_has_data(p) ? 1 : 0;
+    } else if (p->ss == SS_NEED_CODE) {
+        p->ss = SS_ABORTED; p->abort_reason = reason;   // no session on the device: nothing to send
     }
 }
 
@@ -914,7 +1173,7 @@ size_t cpa1_pc_max_burst(void) {
 }
 
 size_t cpa1_pc_build(cpa1_pc_t* p, int16_t* out, size_t cap) {
-    if (p->lost) return 0;
+    if (p->lost || p->ss == SS_NEED_CODE) return 0;
     if (PC_READY(p) && p->noutq) flush_outq(p);
     cpa1_prof_t pr = cpa1_data_prof[p->data_prof];
     const uint8_t* mask = p->tx_mask_id ? p->tx_masks[p->tx_mask_id] : NULL;
@@ -987,6 +1246,7 @@ cpa1_scan_res_t cpa1_pc_scan(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, siz
 
 int cpa1_pc_turn_end(cpa1_pc_t* p, const cpa1_rx_t* rx, bool hdr_fail) {
     if (p->lost) return -1;
+    if (p->ss == SS_NEED_CODE) return CPA1_PC_WAIT_CODE;
     bool ok;
     if (rx) {
         ok = on_burst(p, rx);
@@ -1008,6 +1268,21 @@ int cpa1_pc_turn_end(cpa1_pc_t* p, const cpa1_rx_t* rx, bool hdr_fail) {
                 return -1;
             }
         }
+    }
+    if (p->ss == SS_ABORT9) {
+        // §10.4: repeat the ABORT(9) burst until the device acknowledged the block
+        if ((ok && !tx_has_data(p)) || ++p->abort9_tries >= CPA1_PC_ABORT_TRIES) to_need_code(p);
+        else return 0;
+    }
+    if (p->ss == SS_NEED_CODE) return CPA1_PC_WAIT_CODE;
+    if (p->cancel && p->ss == SS_WAIT_CONFIRM) {
+        if (++p->cancel_turns < CPA1_PC_ABORT_TRIES) return 0;
+        // CONFIRMED never came: a plain ABORT is the last thing left to say
+        uint8_t why = (uint8_t)(p->cancel - 1);
+        p->cancel = 0;
+        abort_session(p, why);
+        p->end_out = 1;
+        return 0;
     }
     if (p->ss == SS_ABORTED || p->ss == SS_CLOSED) {
         // cpa1_pc_close() during this turn: send the ABORT/CLOSE burst first
@@ -1039,16 +1314,18 @@ void cpa1_pc_status(const cpa1_pc_t* p, cpa1_pc_status_t* st) {
     memset(st, 0, sizeof *st);
     switch (p->ss) {
     case SS_WAIT_HELLO_R: st->state = CPA1_PC_HELLO; break;
-    case SS_WAIT_CONFIRM: st->state = CPA1_PC_SAS; break;
+    case SS_WAIT_CONFIRM: st->state = p->hs == 2 ? CPA1_PC_HELLO : CPA1_PC_SAS; break;
     case SS_CONFIRMED:    st->state = p->code_ok ? CPA1_PC_READY : CPA1_PC_SAS; break;
+    case SS_NEED_CODE:    st->state = CPA1_PC_NEED_CODE; break;
+    case SS_ABORT9:       st->state = CPA1_PC_HELLO; break;   // code_wrong: «Код неверный», telling the device
     case SS_ABORTED:      st->state = CPA1_PC_ABORTED; break;
     default:              st->state = CPA1_PC_CLOSED; break;
     }
     if (p->lost) st->state = CPA1_PC_LOST;
     st->lost_reason = p->lost_reason;
     st->abort_reason = p->abort_reason;
-    if (p->code_ok && (p->ss == SS_WAIT_CONFIRM || p->ss == SS_CONFIRMED))
-        memcpy(st->sas, p->sas, sizeof st->sas);      // v4.4: never before a correct entry
+    if (p->hs == 1 && p->code_ok && (p->ss == SS_WAIT_CONFIRM || p->ss == SS_CONFIRMED))
+        memcpy(st->sas, p->sas, sizeof st->sas);      // v1: never before a correct entry
     st->link_id = p->link_id;
     st->dev_max_prof = p->dev_max;
     st->prof_tx = p->data_prof; st->ctrl_tx = p->ctrl_prof;
@@ -1068,7 +1345,12 @@ void cpa1_pc_status(const cpa1_pc_t* p, cpa1_pc_status_t* st) {
     st->acks_bad_tag = p->acks_bad_tag; st->foreign = p->foreign;
     st->lost_count = p->lost_count;
     st->hint_quiet = p->hint_quiet;
+    st->hs = p->hs_dev;
     st->code_ok = p->code_ok;
+    st->checking = p->hs == 2 && !p->cancel && (p->ss == SS_WAIT_HELLO_R || p->ss == SS_WAIT_CONFIRM);
+    st->closing = p->cancel != 0 || p->end_out == 1;
+    st->code_wrong = p->code_wrong;
+    st->code_attempt = (uint8_t)(p->code_bad >= CPA1_PC_CODE_TRIES ? CPA1_PC_CODE_TRIES : p->code_bad + 1);
     st->last_burst = p->end_out == 2;
     st->dev_confirmed = p->ss == SS_CONFIRMED || (p->ss == SS_CLOSED && p->closing);
     st->code_failed = p->code_failed;

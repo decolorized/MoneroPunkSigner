@@ -4,8 +4,12 @@
 // AudioLink — звуковой линк CPA1 с ColdPunk (ColdPunk tools/docs/audio_link.md).
 //
 // Один на всё приложение (instance()): подключение, ввод 6-значного кода с
-// экрана устройства ОДИН раз (v4.4: ПК свой код не показывает, а проверяет
-// введённый, §10.1), дальше сессия живёт до «Отключить» или потери связи. Любые
+// экрана устройства ОДИН раз за подключение, дальше сессия живёт до
+// «Отключить» или потери связи. v5.0 (§10.4): сначала пробная HELLO v1;
+// прошивка 0.3.40 отвечает ABORT(3) — тогда спрашиваем код (Code), шлём
+// HELLO v2 с PAKE (Checking), код проверяет само устройство; неверный —
+// снова Code с «попытка N из 3». Старая прошивка (0.3.38–0.3.39): v1 —
+// ввод кода после REVEAL и «Совпадает» на устройстве (§10.7). Любые
 // операции протокола 3 (HidOperation, визард) идут через AudioTransport
 // поверх текущего линка и не начинают новое рукопожатие.
 //
@@ -30,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "AudioBackend.h"
 #include "ITransport.h"
@@ -45,18 +50,22 @@ class AudioLink : public QObject
 public:
     enum State {
         Idle = 0,       // не подключено
-        Calling,        // ждём ответа устройства (HELLO); громкость растёт по шагам
-        Code,           // ввести код с экрана устройства, затем «Совпадает» на устройстве
+        Calling,        // ждём ответа устройства (пробная HELLO); громкость растёт по шагам
+        Code,           // ввести код с экрана устройства (v1: затем «Совпадает» на устройстве)
         Ready,          // код подтверждён, канал зашифрован
         Lost,           // связь потеряна / сессия закрыта (см. lastError())
+        Checking,       // v2: «Проверка кода…» (или сообщаем устройству о неверном коде)
     };
     Q_ENUM(State)
 
     struct Stats {
         State   state = Idle;
-        QString code;                 // "891 803", только после верного ввода
-        bool    codeOk = false;       // код введён верно
-        bool    devConfirmed = false; // на устройстве нажали «Совпадает»
+        QString code;                 // v1: "891 803", только после верного ввода
+        int     hs = 0;               // рукопожатие устройства: 0 неизвестно, 1 (0.3.38–39), 2 (0.3.40+)
+        bool    codeOk = false;       // код верный (v2: устройство доказало, что знает его)
+        bool    codeWrong = false;    // v2: последний введённый код неверный
+        int     codeAttempt = 1;      // номер попытки 1..3
+        bool    devConfirmed = false; // устройство подтвердило (v1: нажали «Совпадает»)
         int     codeTriesLeft = 3;
         int     profTx = 2, ctrlTx = 1, profRx = 0;
         float   levelDbfs = -36.0f;   // моя громкость
@@ -80,11 +89,14 @@ public:
     // подтверждения — ABORT(2) («Отмена», §10.4), стоп звука.
     void disconnectLink();
 
-    // v4.4 (§10.1): пользователь ввёл код с экрана устройства. Пробелы и
-    // прочее игнорируются. Любой поток; ответ сразу.
-    enum CodeResult { CodeOk = 0, CodeWrong, CodeFailed, CodeFormat, CodeNotNow };
+    // Пользователь ввёл код с экрана устройства. Пробелы и прочее
+    // игнорируются. Любой поток; ответ сразу. v2: CodeChecking — код ушёл на
+    // проверку, итог придёт состоянием (Ready / снова Code с codeWrong /
+    // Lost после 3 неверных). v1: CodeOk / CodeWrong / CodeFailed сразу.
+    enum CodeResult { CodeOk = 0, CodeWrong, CodeFailed, CodeFormat, CodeNotNow, CodeChecking };
     CodeResult enterCode(const QString &typed, int *triesLeft = nullptr);
-    // Срок на ввод кода и «Совпадает» (T_CODE, как у BLE-клиента: устройство ждёт 120 с).
+    // v1: срок на ввод кода и «Совпадает» (T_CODE: устройство ждёт 120 с).
+    // v2 устройство ждёт ввода сколько угодно (код на экране, связи нет).
     static constexpr int kCodeTimeoutMs = 125000;
 
     State   state() const { return State(m_state.load()); }
@@ -107,8 +119,8 @@ public:
 
 signals:
     void stateChanged(int state);
-    void codeRequested();                 // REVEAL отправлен: просить ввести код
-    void codeAccepted(const QString &code);   // код введён верно
+    void codeRequested();                 // просить ввести код (v2: на каждую попытку)
+    void codeAccepted(const QString &code);   // v1: код введён верно (v2: стало Ready)
     void statsChanged();
     // Подсказка пользователю (§14 п. 9). Одна и та же — один раз за подключение.
     void hint(const QString &text);
@@ -119,6 +131,11 @@ private:
     ~AudioLink() override;
 
     void run(int maxVolumePct, QByteArray name);
+    // Своя пачка и ответ на неё (ход §7.2). Возвращает cpa1_pc_turn_end();
+    // INT_MIN — прервано stop / ошибка звука. *answered — устройство ответило.
+    int  turn(::cpa1_pc *pc, std::unique_lock<std::mutex> &pcl, std::vector<int16_t> &burst,
+              std::vector<int16_t> &cap, const std::atomic_bool &stop, bool *answered, bool *hdrFail,
+              bool *lastBurst);
     void setState(State s);
     void fail(const QString &why);
     void emitHint(const QString &text);

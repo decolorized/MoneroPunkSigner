@@ -4,10 +4,15 @@ Python device model (ColdPunk tools/audio_link/cpa1_proto.py, role "dev")
 through the channel model of tools/audio_link/sim.py. The ColdPunk folder is
 only read (imports), nothing is written there.
 
+The model device is 0.3.40 (handshake v2, audio_link.md v5.0): the PC probes
+with HELLO v1, gets ABORT(3), the "user" types dev.code, HELLO v2 follows.
+--wrong N: type N wrong codes first (N = 3: the device must lock).
+--v1: the device is 0.3.38-0.3.39 (handshake v1, «Совпадает»).
+
     S=..    (src/cpa1)
     cc -O2 -shared -fPIC -I$S -o libpc.so pc_shim.c $S/cpa1_pc.c $S/cpa1_os_random.c \
-       $S/transfer/cpa1_fec.c $S/transfer/cpa1_modem.c $S/crypto/*.c -lm
-    python3 -B sim_pc.py --coldpunk PATH_TO_ColdPunk near_quiet,mid,near_loss20
+       $S/cpa1_mw_random.c $S/transfer/cpa1_fec.c $S/transfer/cpa1_modem.c $S/crypto/*.c -lm
+    python3 -B sim_pc.py --coldpunk PATH_TO_ColdPunk near_quiet,mid,near_loss20 [--wrong 1] [--v1]
 """
 import ctypes, json, os, sys, time
 
@@ -16,6 +21,11 @@ cp = os.environ.get("COLDPUNK")
 if "--coldpunk" in sys.argv:
     i = sys.argv.index("--coldpunk"); cp = sys.argv[i + 1]; del sys.argv[i:i + 2]
 if not cp: sys.exit("pass --coldpunk PATH_TO_ColdPunk or set COLDPUNK")
+WRONG = 0
+if "--wrong" in sys.argv:
+    i = sys.argv.index("--wrong"); WRONG = int(sys.argv[i + 1]); del sys.argv[i:i + 2]
+V1 = "--v1" in sys.argv
+if V1: sys.argv.remove("--v1")
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(cp, "tools", "audio_link"))
 import numpy as np
@@ -39,8 +49,11 @@ class St(ctypes.Structure):
                 ("bursts_tx", ctypes.c_uint32), ("bursts_rx", ctypes.c_uint32), ("timeouts", ctypes.c_uint32),
                 ("blocks_rx", ctypes.c_uint32), ("blocks_bad", ctypes.c_uint32), ("acks_bad_tag", ctypes.c_uint32),
                 ("foreign", ctypes.c_uint32), ("lost_count", ctypes.c_uint), ("hint_quiet", ctypes.c_bool),
-                ("code_ok", ctypes.c_bool), ("dev_confirmed", ctypes.c_bool), ("code_failed", ctypes.c_bool),
-                ("code_tries_left", ctypes.c_uint8), ("last_burst", ctypes.c_bool)]
+                ("hs", ctypes.c_uint8), ("code_ok", ctypes.c_bool), ("checking", ctypes.c_bool),
+                ("code_wrong", ctypes.c_bool), ("code_attempt", ctypes.c_uint8),
+                ("dev_confirmed", ctypes.c_bool), ("code_failed", ctypes.c_bool),
+                ("code_tries_left", ctypes.c_uint8), ("last_burst", ctypes.c_bool), ("closing", ctypes.c_bool)]
+READY, NEED_CODE = 2, 6
 assert ctypes.sizeof(St) == L.pc_status_size(), (ctypes.sizeof(St), L.pc_status_size())
 
 
@@ -49,11 +62,13 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
     out = (ctypes.c_int16 * L.pc_max())()
     rbuf = (ctypes.c_uint8 * 400000)()
     dev = Endpoint("dev", link_id=0, rng=np.random.default_rng(seed + 1))
+    if V1: dev.hs = 1
     dapp = DeviceApp(); app = PCApp(ops); st = St()
     t = 0.0; user_wait = 0; stats = dict(bursts=0, timeouts=0); profs = []; tx_prog = []; rx_prog = []
+    typed = dict(wrong=0, right=0, codes=[dev.code]); probe_fails = None
     while t < limit_s and not app.done():
         L.pc_status(ctypes.byref(st))
-        if st.state == 2:
+        if st.state == READY:
             req = app.next_request()
             if req is not None: assert L.pc_send(req, len(req))
         n = L.pc_build(out, len(out))
@@ -63,6 +78,7 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
         y, _ = chan_pd(x)
         t += len(x) / FS + GAP
         heard = dev.on_burst(__import__("sim").rx(y, dev.rx_masks))
+        if dev.code != typed["codes"][-1]: typed["codes"].append(dev.code)
         if heard:
             s = dev.session
             if s and s.state == "wait_user":
@@ -102,15 +118,38 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
         if st.tx_prog: tx_prog.append((st.tx_done, st.tx_total))
         if st.rx_prog: rx_prog.append((st.rx_done, st.rx_total))
         if verbose:
-            print("t=%.1f st=%d A%d/C%d %.0f dBFS heard=%s ans=%s snr=%.1f wait=%d op=%s" % (
-                t, st.state, st.prof_tx, st.ctrl_tx, st.level_dbfs, heard, bool(h.value), st.snr_db, w,
+            print("t=%.1f st=%d hs=%d A%d/C%d %.0f dBFS heard=%s ans=%s snr=%.1f wait=%d op=%s" % (
+                t, st.state, st.hs, st.prof_tx, st.ctrl_tx, st.level_dbfs, heard, bool(h.value), st.snr_db, w,
                 app.wait and app.wait[0]))
+        if st.state == NEED_CODE:
+            # v2: the user reads the code on the device screen and types it
+            if probe_fails is None: probe_fails = dev.fails
+            if typed["wrong"] < WRONG:
+                bad = dev.code[:5] + str((int(dev.code[5]) + 1 + typed["wrong"]) % 10)
+                typed["wrong"] += 1
+                assert L.pc_code(bad.encode()) == 5, "CPA1_CODE_CHECKING"
+            else:
+                typed["right"] += 1
+                assert L.pc_code((dev.code[:3] + " " + dev.code[3:]).encode()) == 5, "CPA1_CODE_CHECKING"
+            t += 3.0                                   # typing
+            continue
         if w < 0: break
         if not st.transferring and not dev.tx.has_data():
             if (app.wait and app.wait[0] == "WAIT") or dev.busy: t += 1.0
     L.pc_status(ctypes.byref(st))
     mono = all(b >= a for a, b in zip(tx_prog, tx_prog[1:]) if b >= a or True) if tx_prog else True
-    return dict(name=name, ok=app.done(), time_s=round(t, 1), state=st.state, lost=st.lost_reason, stats=stats,
+    if not V1:
+        # §10.2: the probe spends no try; each wrong code one try and a new code
+        assert probe_fails == 0, probe_fails
+        assert len(typed["codes"]) == 1 + min(WRONG, 3), typed["codes"]
+        if WRONG >= 3:
+            assert dev.locked and st.code_failed and st.abort_reason == 9 and not app.done()
+        else:
+            # §10.2 / firmware: a right CONFIRM resets fails to 0. The Python model
+            # (cpa1_proto.py, 2026-12-13) never resets it, so it shows WRONG here.
+            assert dev.fails in (0, WRONG) and st.hs == 2, dev.fails
+    return dict(name=name, ok=app.done() or (WRONG >= 3 and st.code_failed), time_s=round(t, 1), state=st.state,
+                lost=st.lost_reason, stats=stats, hs=st.hs, typed=typed,
                 errors=app.results.get("errors"), files={k: len(v) for k, v in app.results.items() if k.startswith("file")},
                 pc_bad_tag=st.acks_bad_tag, dev_bad_tag=dev.stats["acks_bad_tag"], prof_max_pc=max(profs) if profs else 0,
                 dev_prof_max=dev.data_prof, tx_prog=tx_prog, rx_prog=rx_prog)

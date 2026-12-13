@@ -6,9 +6,12 @@
 //   -> cpa1_pc -> SimBackend: канал (затухание, шум, задержка) -> устройство
 //   из прошивки ColdPunk (src/cpa1/transfer/cpa1_link.c) с игрушечным
 //   приложением протокола 3 -> обратно.
-// Проверяет: подключение с кодом один раз, две операции подряд в одной
-// сессии (INFO + PUT outputs -> waitForResult key images -> GET -> CLEAR),
-// прогресс, «Отключить» (CLOSE доходит до устройства).
+// Проверяет (audio_link.md v5.0): пробная HELLO -> ABORT(3) -> ввод кода ->
+// рукопожатие v2 (неверный код -> «попытка 2 из 3», устройство меняет код),
+// две операции подряд в одной сессии (INFO + PUT outputs -> waitForResult key
+// images -> GET -> CLEAR), REQ 3, прогресс, «Отключить» (CLOSE доходит до
+// устройства), 3 неверных кода (устройство замолкает), «Отмена» у поля кода,
+// старая прошивка 0.3.39 (tests/dev_v1: v1, «Совпадает»).
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -31,11 +34,13 @@
 #include <QJsonObject>
 #include "MwWallet.h"
 #include "cpa1_pc.h"
+#include "dev_v1/dev_v1.h"
 
 extern "C" void mw_random_bytes(void *out, size_t len) { cpa1_os_random(out, len); }
 
 static int g_fail = 0;
 static std::atomic_int g_devState{0}, g_confirms{0};   // переживают SimBackend
+static std::atomic_int g_devFails{0}, g_devLocked{0}, g_devAbort{0};
 #define CHECK(c) do { if (!(c)) { ++g_fail; qWarning("FAIL %s:%d: %s", __FILE__, __LINE__, #c); } } while (0)
 
 // ---------------------------------------------------------------- device app (protocol 3)
@@ -111,16 +116,32 @@ static size_t devHandle(const uint8_t *m, size_t n, uint8_t *out, size_t cap)
 class SimBackend : public MwAudio::AudioBackend
 {
 public:
-    SimBackend()
+    // v1 = true: прошивка 0.3.39 (рукопожатие v1, «Совпадает»), иначе 0.3.40.
+    explicit SimBackend(bool v1 = false)
+        : m_v1(v1)
     {
-        cpa1_dev_port_t port{};
-        port.handle = devHandle;
-        m_dev = cpa1_dev_create(&port, 70);
+        if (v1) {
+            m_dev1 = dev_v1_create(devHandle);
+        } else {
+            cpa1_dev_port_t port{};
+            port.handle = devHandle;
+            m_dev = cpa1_dev_create(&port, 70);
+        }
         m_work = std::malloc(cpa1_rx_work_size());
         m_blk = static_cast<uint8_t(*)[CPA1_DATA_PAYLOAD]>(std::malloc(CPA1_MAX_BLOCKS * CPA1_DATA_PAYLOAD));
         m_reply.resize(cpa1_dev_max_burst());
+        g_devFails = 0; g_devLocked = 0; g_devAbort = 0;
+        if (!v1) {
+            cpa1_status_t ds;
+            cpa1_dev_status(m_dev, &ds);
+            m_devCode = QString::fromLatin1(ds.code);     // «Код для ПК» с самого начала
+        }
     }
-    ~SimBackend() override { cpa1_dev_destroy(m_dev); std::free(m_work); std::free(m_blk); }
+    ~SimBackend() override
+    {
+        if (m_v1) dev_v1_destroy(m_dev1); else cpa1_dev_destroy(m_dev);
+        std::free(m_work); std::free(m_blk);
+    }
 
     bool start(QString *) override { return true; }
     void stop() override {}
@@ -141,20 +162,40 @@ public:
         if (cpa1_find_burst(y.data(), y.size(), 0, 0.25f, &pos, &next)) {
             static cpa1_rx_t rx;
             rx.blk_data = m_blk;
-            cpa1_receive(y.data(), y.size(), pos, cpa1_dev_rx_masks(m_dev), m_work, &rx);
-            reply = cpa1_dev_on_burst(m_dev, &rx, m_now += 2000);
+            if (m_v1) {
+                cpa1_receive(y.data(), y.size(), pos, dev_v1_rx_masks(m_dev1), m_work, &rx);
+                reply = dev_v1_on_burst(m_dev1, &rx, m_now += 2000);
+            } else {
+                cpa1_receive(y.data(), y.size(), pos, cpa1_dev_rx_masks(m_dev), m_work, &rx);
+                reply = cpa1_dev_on_burst(m_dev, &rx, m_now += 2000);
+            }
         }
-        cpa1_status_t ds;
-        cpa1_dev_status(m_dev, &ds);
-        g_devState = ds.state;
-        if (ds.state == CPA1_S_SAS) {
-            { std::lock_guard<std::mutex> lk2(m_mx); m_devCode = QString::fromLatin1(ds.sas); }
-            if (++m_sasTurns >= 2) { cpa1_dev_user_answer(m_dev, true); ++g_confirms; }
+        if (m_v1) {
+            char sas[8];
+            uint8_t why = 0;
+            const int st = dev_v1_state(m_dev1, sas, &why);
+            g_devState = st == DEV_V1_READY ? CPA1_S_READY : st == DEV_V1_ABORTED ? CPA1_S_ABORTED
+                       : st == DEV_V1_CLOSED ? CPA1_S_CLOSED : CPA1_S_HANDSHAKE;
+            g_devAbort = why;
+            if (st == DEV_V1_SAS) {
+                { std::lock_guard<std::mutex> lk2(m_mx); m_devCode = QString::fromLatin1(sas); }
+                if (++m_sasTurns >= 2) { dev_v1_answer(m_dev1, true); ++g_confirms; }
+            }
+        } else {
+            cpa1_status_t ds;
+            cpa1_dev_status(m_dev, &ds);
+            if (ds.state == CPA1_S_READY && g_devState != CPA1_S_READY) ++g_confirms;
+            g_devState = ds.state;
+            g_devFails = ds.fails;
+            g_devLocked = ds.locked;
+            g_devAbort = ds.abort_reason;
+            if (ds.code[0]) { std::lock_guard<std::mutex> lk2(m_mx); m_devCode = QString::fromLatin1(ds.code); }
         }
         std::lock_guard<std::mutex> lk(m_mx);
         const quint64 from = m_cap.size();
         if (reply) {
-            const size_t k = cpa1_dev_build(m_dev, m_reply.data(), m_reply.size());
+            const size_t k = m_v1 ? dev_v1_build(m_dev1, m_reply.data(), m_reply.size())
+                                  : cpa1_dev_build(m_dev, m_reply.data(), m_reply.size());
             std::vector<int16_t> z;
             channel(m_reply.data(), k, 7200, 4000, z);
             m_cap.insert(m_cap.end(), z.begin(), z.end());
@@ -181,7 +222,9 @@ private:
         }
     }
 
-    cpa1_dev_t *m_dev;
+    bool m_v1 = false;
+    cpa1_dev_t *m_dev = nullptr;
+    void *m_dev1 = nullptr;
     void *m_work;
     uint8_t (*m_blk)[CPA1_DATA_PAYLOAD];
     std::vector<int16_t> m_reply;
@@ -216,22 +259,31 @@ int main(int argc, char **argv)
 
     QString err;
     CHECK(link->connectLink(std::move(sim), 70, QStringLiteral("MoneroPunkSigner"), &err));
-    // v4.4: the user types the code from the device screen; the PC shows nothing before
-    CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && !simp->devCode().isEmpty(); }, 60000));
-    CHECK(codeAsked && link->code().isEmpty() && link->stats().code.isEmpty());
+    // v5.0: probe -> ABORT(3) -> the code field; the probe costs no try
+    const QString code1 = simp->devCode();
+    CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && codeAsked; }, 60000));
+    CHECK(codeAsked && link->stats().hs == 2 && !link->stats().codeWrong && link->stats().codeAttempt == 1);
+    CHECK(g_devFails == 0 && simp->devCode() == code1 && link->code().isEmpty());
     {
-        QString bad = simp->devCode();
+        CHECK(link->enterCode(QStringLiteral("12")) == MwAudio::AudioLink::CodeFormat);
+        CHECK(link->state() == MwAudio::AudioLink::Code);
+        QString bad = code1;
         bad[0] = QChar('0' + (bad[0].digitValue() + 3) % 10);
         int left = -1;
-        CHECK(link->enterCode(bad, &left) == MwAudio::AudioLink::CodeWrong && left == 2);
-        CHECK(link->enterCode(QStringLiteral("12")) == MwAudio::AudioLink::CodeFormat);
-        CHECK(link->code().isEmpty());
+        codeAsked = false;
+        CHECK(link->enterCode(bad, &left) == MwAudio::AudioLink::CodeChecking && left == 3);
+        CHECK(link->state() == MwAudio::AudioLink::Checking);
+        // «Код неверный. Введите новый код с экрана устройства (попытка 2 из 3)»
+        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && codeAsked; }, 60000));
+        const auto s = link->stats();
+        CHECK(codeAsked && s.codeWrong && s.codeAttempt == 2 && s.codeTriesLeft == 2);
+        CHECK(g_devFails == 1 && g_devAbort == CPA1_E_CODE && simp->devCode() != code1);
         const QString spaced = simp->devCode().left(3) + ' ' + simp->devCode().mid(3);
-        CHECK(link->enterCode(spaced, &left) == MwAudio::AudioLink::CodeOk);
+        CHECK(link->enterCode(spaced, &left) == MwAudio::AudioLink::CodeChecking);
     }
     CHECK(waitFor([&] { return link->isReady(); }, 60000));
-    CHECK(!codeShown.isEmpty() && codeShown.remove(' ') == simp->devCode());
-    qInfo("connected in %.1f s, code %s", clock.elapsed() / 1000.0, qPrintable(link->code()));
+    CHECK(link->stats().codeOk && g_devFails == 0 && g_confirms == 1);
+    qInfo("connected in %.1f s", clock.elapsed() / 1000.0);
 
     // Операция 1: INFO через Wallet поверх звука.
     {
@@ -325,32 +377,67 @@ int main(int argc, char **argv)
         CHECK(!w.open(&tr));
         qInfo() << "not connected:" << w.lastError();
     }
-    // v4.4: 3 wrong codes -> ABORT(2), the link is lost with a clear text
+    // v5.0: 3 wrong codes in a row -> the link is lost, the device stops answering
     {
         auto sim2 = std::make_unique<SimBackend>();
         SimBackend *s2 = sim2.get();
         CHECK(link->connectLink(std::move(sim2), 70, QStringLiteral("MoneroPunkSigner"), &err));
-        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && !s2->devCode().isEmpty(); }, 60000));
-        QString bad = s2->devCode();
-        bad[5] = QChar('0' + (bad[5].digitValue() + 1) % 10);
-        CHECK(link->enterCode(bad) == MwAudio::AudioLink::CodeWrong);
-        CHECK(link->enterCode(bad) == MwAudio::AudioLink::CodeWrong);
-        CHECK(link->enterCode(bad) == MwAudio::AudioLink::CodeFailed);
+        for (int i = 1; i <= 3; ++i) {
+            CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code
+                                       || link->state() == MwAudio::AudioLink::Lost; }, 60000));
+            CHECK(link->state() == MwAudio::AudioLink::Code && link->stats().codeAttempt == i);
+            QString bad = s2->devCode();
+            bad[5] = QChar('0' + (bad[5].digitValue() + 1) % 10);
+            CHECK(link->enterCode(bad) == MwAudio::AudioLink::CodeChecking);
+            CHECK(waitFor([&] { return link->state() != MwAudio::AudioLink::Checking; }, 60000));
+        }
         CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Lost; }, 60000));
         CHECK(link->lastError().contains(QStringLiteral("3 times")));
-        CHECK(g_devState == CPA1_S_ABORTED || g_devState == CPA1_S_CLOSED);
+        CHECK(g_devLocked && g_devFails == 3);
         qInfo() << "3 wrong codes:" << link->lastError();
         link->disconnectLink();
     }
-    // «Отмена» while the code is asked: the device gets ABORT(2) / CLOSE(2)
+    // «Отмена» at the code field: nothing is sent, the device keeps its code, no try spent
     {
         auto sim3 = std::make_unique<SimBackend>();
         SimBackend *s3 = sim3.get();
+        const QString c3 = s3->devCode();
         CHECK(link->connectLink(std::move(sim3), 70, QStringLiteral("MoneroPunkSigner"), &err));
-        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && !s3->devCode().isEmpty(); }, 60000));
-        link->disconnectLink();
-        CHECK(g_devState == CPA1_S_ABORTED || g_devState == CPA1_S_CLOSED);
+        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code; }, 60000));
+        CHECK(s3->devCode() == c3);
+        const int bursts = int(link->stats().bursts);
+        link->disconnectLink();                      // the backend (s3) is gone after this
+        CHECK(g_devFails == 0 && bursts == 1);
         CHECK(link->state() == MwAudio::AudioLink::Idle);
+    }
+    // Old firmware 0.3.39: the probe is a v1 HELLO, so v1 goes on (code after REVEAL, «Совпадает»)
+    {
+        auto sim4 = std::make_unique<SimBackend>(true);
+        SimBackend *s4 = sim4.get();
+        g_confirms = 0;
+        g_devState = 0;
+        CHECK(link->connectLink(std::move(sim4), 70, QStringLiteral("MoneroPunkSigner"), &err));
+        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && !s4->devCode().isEmpty(); }, 60000));
+        CHECK(link->stats().hs == 1 && link->code().isEmpty());
+        QString bad = s4->devCode();
+        bad[0] = QChar('0' + (bad[0].digitValue() + 3) % 10);
+        int left = -1;
+        CHECK(link->enterCode(bad, &left) == MwAudio::AudioLink::CodeWrong && left == 2);
+        const QString spaced = s4->devCode().left(3) + ' ' + s4->devCode().mid(3);
+        CHECK(link->enterCode(spaced, &left) == MwAudio::AudioLink::CodeOk);
+        CHECK(waitFor([&] { return link->isReady(); }, 60000));
+        CHECK(link->code().remove(' ') == s4->devCode() && g_confirms == 1);
+        {
+            MwAudio::AudioTransport tr;
+            MwLink::Wallet w;
+            CHECK(w.open(&tr));
+            int rtt = 0;
+            CHECK(w.ping(&rtt));
+            w.close();
+        }
+        link->disconnectLink();
+        CHECK(g_devState == CPA1_S_CLOSED);
+        qInfo("old firmware (v1): ok");
     }
 
     qInfo("%s", g_fail ? "FAILED" : "all ok");

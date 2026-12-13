@@ -27,8 +27,8 @@ AudioSettingsWidget::AudioSettingsWidget(QWidget *parent)
 
     auto *info = new QLabel(tr("The ColdPunk device can exchange data with this program by sound: "
                                "no cable, only the microphone and the speaker. Every connection "
-                               "starts quiet and gets louder step by step; the 6-digit code is "
-                               "checked on the device once per connection.\n\n"
+                               "starts quiet and gets louder step by step; the 6-digit code from "
+                               "the device screen is typed here once per connection.\n\n"
                                "Use the built-in or a USB microphone and speaker. Bluetooth "
                                "headsets and speakers do not work."), this);
     info->setWordWrap(true);
@@ -78,7 +78,8 @@ AudioSettingsWidget::AudioSettingsWidget(QWidget *parent)
         AudioLink *link = AudioLink::instance();
         const AudioLink::State s = link->state();
         const bool needCode = s == AudioLink::Code && !link->stats().codeOk;
-        if (!needCode && (s == AudioLink::Calling || s == AudioLink::Code || s == AudioLink::Ready)) {
+        if (!needCode && (s == AudioLink::Calling || s == AudioLink::Code || s == AudioLink::Ready
+                          || s == AudioLink::Checking)) {
             link->disconnectLink();
         } else {
             AudioConnectDialog dialog(this);
@@ -149,8 +150,13 @@ void AudioSettingsWidget::refreshState()
             : tr("Type the code from the device screen in the connection window."));
         m_btnConnect->setText(link->stats().codeOk ? tr("Disconnect") : tr("Enter code…"));
         break;
+    case AudioLink::Checking:
+        m_state->setText(tr("Checking the code…"));
+        m_btnConnect->setText(tr("Disconnect"));
+        break;
     case AudioLink::Ready:
-        m_state->setText(tr("Connected by sound (code %1).").arg(link->code()));
+        m_state->setText(link->code().isEmpty() ? tr("Connected by sound.")
+                                                : tr("Connected by sound (code %1).").arg(link->code()));
         m_btnConnect->setText(tr("Disconnect"));
         break;
     case AudioLink::Lost:

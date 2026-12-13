@@ -39,9 +39,27 @@ static float  s_up_norm, s_down_norm;
 static cpx*   s_up_f;                // conj(FFT_8192(up-chirp))
 static cpx*   s_det;                 // detection work, 8192
 static float* s_train_sym;           // training OFDM symbol, 1280 samples
-static cpx    s_train[CPA1_NUSED];   // training spectrum
-static cpx    s_w160[CPA1_NUSED];    // exp(-2 pi i k / 160)
 static bool   s_init;
+
+// Big work arrays. They were static (~32 KB of .bss in internal DRAM, which
+// left no room for Bluetooth and starved the heap at boot). Now one block,
+// allocated (PSRAM if present) on the first cpa1_modem_init(), i.e. only
+// when the "Обмен звуком" screen is opened.
+#define LOC_C_MAX (2 * 400 + 2)
+typedef struct {
+    cpx   train[CPA1_NUSED];                    // training spectrum
+    cpx   w160[CPA1_NUSED];                     // exp(-2 pi i k / 160)
+    cpx   X[CPA1_NFFT];                         // ofdm_symbol()
+    cpx   buf[CPA1_NFFT];                       // fft_at()
+    float bslope[CPA1_RX_MAX_DATA_SYMS];        // section()
+    cpx   cwin[CPA1_RX_MAX_DATA_SYMS];          // section()
+    float c[LOC_C_MAX];                         // locate_down()
+    uint8_t hb[1120];                           // header bits
+    float refv[CPA1_HDR_SYMS * CPA1_NDATA];     // header reference
+} modem_ws_t;
+static modem_ws_t* s_ws;
+#define s_train (s_ws->train)
+#define s_w160  (s_ws->w160)
 
 // ---------------------------------------------------------------- FFT
 static void fft(cpx* a, unsigned n) {          // forward, in place, unnormalized
@@ -100,7 +118,8 @@ bool cpa1_modem_init(void) {
     s_up_f = (cpx*)big_alloc(sizeof(cpx) * DET_N);
     s_det = (cpx*)big_alloc(sizeof(cpx) * DET_N);
     s_train_sym = (float*)big_alloc(sizeof(float) * CPA1_NSYM);
-    if (!s_twc || !s_tws || !s_up || !s_down || !s_up_f || !s_det || !s_train_sym) return false;
+    if (!s_ws) s_ws = (modem_ws_t*)big_alloc(sizeof(modem_ws_t));
+    if (!s_ws || !s_twc || !s_tws || !s_up || !s_down || !s_up_f || !s_det || !s_train_sym) return false;
     for (unsigned k = 0; k < FFT_MAX / 2; ++k) {
         s_twc[k] = (float)cos(2.0 * M_PI * k / FFT_MAX);
         s_tws[k] = (float)sin(2.0 * M_PI * k / FFT_MAX);
@@ -148,8 +167,8 @@ static cpx modulate(const uint8_t* b, unsigned m) {
 }
 
 static void ofdm_symbol(const cpx* spec160, float* out) {
-    static cpx X[CPA1_NFFT];
-    memset(X, 0, sizeof(X));
+    cpx* X = s_ws->X;
+    memset(X, 0, sizeof(cpx) * CPA1_NFFT);
     for (unsigned k = 0; k < CPA1_NUSED; ++k) {
         unsigned b = CPA1_BIN_LO + k;
         X[b] = spec160[k];
@@ -305,7 +324,8 @@ typedef struct {
     double perr;
     long   pn;
     // work (in the caller's work area)
-    float* grid;       // LLR grid of the current section [S][nc][m]
+    int8_t* grid;      // LLR grid of the current section [S][nc][m], int8 x gscale[S]
+    float*  gscale;    // per-symbol LLR scale of the grid
     cpx*   P;          // pilots per symbol [S][20]
     float* esym;       // [S]
     float* ehist;      // all symbols so far
@@ -322,8 +342,16 @@ typedef struct {
 #define GRID_MAX ((size_t)CPA1_RX_MAX_DATA_SYMS * CPA1_NDATA * 6)
 #define BLK_MAX  (4092u * 4u)
 
+// 2026-12-13: the LLR grid is int8 with one float scale per OFDM symbol
+// (was float: 1.07 MB of PSRAM, now 269 KB). Scale = 4 x mean |LLR| of the
+// symbol / 127, so a few very strong LLRs saturate at +-127 (they are sure
+// anyway) instead of crushing the weak ones to 0. Host sweep (AWGN and a
+// two-echo channel, A0/A3/A6/A9): the same block success as float within
+// the trial-to-trial spread.
+#define GRID_CLIP 4.0f
+
 size_t cpa1_rx_work_size(void) {
-    return sizeof(float) * GRID_MAX + sizeof(cpx) * CPA1_RX_MAX_DATA_SYMS * CPA1_NPILOT
+    return sizeof(int8_t) * GRID_MAX + sizeof(float) * CPA1_RX_MAX_DATA_SYMS + 8 + sizeof(cpx) * CPA1_RX_MAX_DATA_SYMS * CPA1_NPILOT
          + sizeof(float) * CPA1_RX_MAX_DATA_SYMS + 2 * sizeof(float) * EH_MAX
          + sizeof(float) * BLK_MAX + cpa1_viterbi_work(CPA1_DATA_CW)
          + sizeof(cpx) * CPA1_HDR_SYMS * CPA1_NDATA + sizeof(float) * CPA1_HDR_SYMS * CPA1_NDATA + 64;
@@ -331,7 +359,9 @@ size_t cpa1_rx_work_size(void) {
 
 static void brx_setup(brx_t* r, void* work) {
     uint8_t* p = (uint8_t*)work;
-    r->grid = (float*)p;  p += sizeof(float) * GRID_MAX;
+    r->grid = (int8_t*)p; p += sizeof(int8_t) * GRID_MAX;
+    p = (uint8_t*)(((uintptr_t)p + 7) & ~(uintptr_t)7);
+    r->gscale = (float*)p; p += sizeof(float) * CPA1_RX_MAX_DATA_SYMS;
     r->P = (cpx*)p;       p += sizeof(cpx) * CPA1_RX_MAX_DATA_SYMS * CPA1_NPILOT;
     r->esym = (float*)p;  p += sizeof(float) * CPA1_RX_MAX_DATA_SYMS;
     r->ehist = (float*)p; p += sizeof(float) * EH_MAX;
@@ -348,7 +378,7 @@ static void brx_setup(brx_t* r, void* work) {
 
 // FFT of OFDM symbol i (0 = first training symbol): the 160 used bins.
 static bool fft_at(brx_t* r, unsigned i, cpx* Y) {
-    static cpx buf[CPA1_NFFT];
+    cpx* buf = s_ws->buf;
     double p = (double)(r->sym0 + (long)i * CPA1_NSYM)
              + ((double)i * CPA1_NSYM + CPA1_CHIRP_UP + CPA1_SYNC_GAP) * r->eps
              + CPA1_NCP - CPA1_BACKOFF;
@@ -471,8 +501,8 @@ static bool section(brx_t* r, unsigned m, const uint16_t* bins, size_t nc,
         }
         D[s] = acc;
     }
-    static float bslope[CPA1_RX_MAX_DATA_SYMS];
-    static cpx cwin[CPA1_RX_MAX_DATA_SYMS];
+    float* bslope = s_ws->bslope;
+    cpx* cwin = s_ws->cwin;
     for (size_t i = 0; i < nsyms; ++i) {
         size_t a0 = i >= (size_t)track ? i - track : 0, a1 = i + track + 1 < nsyms ? i + track + 1 : nsyms;
         cpx sd = {0, 0};
@@ -523,6 +553,7 @@ static bool section(brx_t* r, unsigned m, const uint16_t* bins, size_t nc,
         r->perr += pe / CPA1_NPILOT; r->pn++;
         if (!fft_at(r, 2 + sym_start + (unsigned)i, Y)) return false;
         float lw[6];
+        float* row = r->blk;                          // this symbol's float LLRs (nc * m <= 840)
         for (size_t q = 0; q < nc; ++q) {
             unsigned k = bins[q] - CPA1_BIN_LO;
             cpx he = cmul(r->H[k], cexpi(a + b * (float)k));
@@ -533,11 +564,25 @@ static bool section(brx_t* r, unsigned m, const uint16_t* bins, size_t nc,
             z.re /= h2; z.im /= h2;
             float w = h2 / r->nv[k] / (factor * factor);
             demap(z, w, m, lw);
-            memcpy(&r->grid[(i * nc + q) * m], lw, m * sizeof(float));
+            memcpy(&row[q * m], lw, m * sizeof(float));
             if (r->keep_hdr && i < CPA1_HDR_SYMS && nc == CPA1_NDATA) {
                 r->hz[i * CPA1_NDATA + q] = z;
                 r->hh[i * CPA1_NDATA + q] = h2;
             }
+        }
+        const size_t nl = nc * m;
+        float sa = 0;
+        for (size_t j = 0; j < nl; ++j) sa += fabsf(row[j]);
+        float clip = nl ? GRID_CLIP * sa / (float)nl : 0.f;
+        float sc = clip > 1e-30f ? clip / 127.0f : 1.0f;
+        r->gscale[i] = sc;
+        int8_t* gq = &r->grid[i * nl];
+        for (size_t j = 0; j < nl; ++j) {
+            float v = row[j] / sc;
+            v = v >= 0 ? v + 0.5f : v - 0.5f;
+            if (v > 127.f) v = 127.f;
+            if (v < -127.f) v = -127.f;
+            gq[j] = (int8_t)v;
         }
     }
     return true;
@@ -548,7 +593,7 @@ static void gather(const brx_t* r, size_t i0, size_t n, size_t S, size_t nc, uns
     for (size_t i = 0; i < n; ++i) {
         size_t s, q, t;
         cpa1_il_where(i0 + i, S, nc, &s, &q, &t);
-        out[i] = r->grid[(s * nc + q) * m + t];
+        out[i] = (float)r->grid[(s * nc + q) * m + t] * r->gscale[s];
     }
 }
 
@@ -595,8 +640,8 @@ static bool locate_down(const int16_t* x, size_t n, long center, long span, doub
     long b = center + span + CPA1_CHIRP_DOWN; if (b > (long)n) b = (long)n;
     if (b - a < CPA1_CHIRP_DOWN) return false;
     long nl = b - a - CPA1_CHIRP_DOWN + 1;
-    static float c[2 * 400 + 2];
-    if (nl > (long)(sizeof(c) / sizeof(c[0]))) nl = sizeof(c) / sizeof(c[0]);
+    float* c = s_ws->c;
+    if (nl > (long)LOC_C_MAX) nl = LOC_C_MAX;
     float e = 0;
     for (long j = 0; j < CPA1_CHIRP_DOWN; ++j) { float v = XS(a + j); e += v * v; }
     long bi = 0;
@@ -662,14 +707,14 @@ void cpa1_receive(const int16_t* x, size_t n, size_t start,
     r.perr = 0; r.pn = 0;
     // header again (drift known) -> data-aided SNR
     {
-        static uint8_t hb[1120];
+        uint8_t* hb = s_ws->hb;
         size_t L = cpa1_encode_section(h, CPA1_HDR_LEN, cpa1_hdr_prof, hb);
         size_t T = CPA1_HDR_SYMS * CPA1_NDATA;
         cpa1_scrambler_bits(CPA1_SEED_PAD, hb + L, T - L);
         r.keep_hdr = true;
         section(&r, 1, all, CPA1_NDATA, 0, CPA1_HDR_SYMS);
         r.keep_hdr = false;
-        static float refv[CPA1_HDR_SYMS * CPA1_NDATA];
+        float* refv = s_ws->refv;
         for (size_t i = 0; i < T; ++i) {
             size_t s, q, t;
             cpa1_il_where(i, CPA1_HDR_SYMS, CPA1_NDATA, &s, &q, &t);

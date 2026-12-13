@@ -1,17 +1,22 @@
-// Tests of the CPA1 copy in MoneroPunkSigner (src/cpa1):
+// Tests of the CPA1 copy in MoneroPunkSigner (src/cpa1), audio_link.md v5.0:
 //   1. the copied core against the vectors of appendix A (crypto RFC
-//      vectors, CRC, header) - a diverging copy fails here;
-//   2. the PC endpoint (cpa1_pc.c) against appendix A.10: HELLO, REVEAL,
-//      SAS 891803 and SEALED{LINK: PING} byte for byte, with the device
-//      endpoint of the firmware (transfer/cpa1_link.c) on the other side;
-//   3. a whole connection PC (C) <-> device (C, firmware code) through a
-//      channel with gain, noise and delay: quiet start, code, PING, PUT of
-//      20 KB, GET of 30 KB, CLOSE; and the "device not heard" rule (§8.4).
+//      vectors, CRC, header, PAKE of A.10a) - a diverging copy fails here;
+//   2. the PC endpoint (cpa1_pc.c) byte for byte: A.10a (handshake v2: HELLO,
+//      CONFIRM, then PING) against the 0.3.40 device of the firmware
+//      (transfer/cpa1_link.c), and A.10 (v1: HELLO, REVEAL, SAS 891803,
+//      SEALED{LINK: PING}) against the 0.3.39 device (tests/dev_v1);
+//   3. the version probe (§10.4): HELLO v1 -> ABORT(3) -> code -> HELLO v2,
+//      no try spent on the device; wrong codes (ABORT(9) delivered, new code,
+//      stop after 3, the device locks); cancel;
+//   4. a whole connection PC (C) <-> device (C, firmware code) through a
+//      channel with gain, noise and delay: probe, code, PING, PUT of 20 KB,
+//      GET of 30 KB, CLOSE; and the "device not heard" rule (§8.4).
 // The PC against the Python device model runs in sim_pc.py.
 //
 // Build (any OS with a C99 compiler), from src/cpa1:
-//   cc -O2 -I. tests/test_cpa1_pc.c cpa1_pc.c cpa1_os_random.c transfer/cpa1_fec.c
-//      transfer/cpa1_modem.c transfer/cpa1_link.c crypto/*.c -lm -o test_cpa1_pc
+//   cc -O2 -I. -Itransfer tests/test_cpa1_pc.c tests/dev_v1/dev_v1.c cpa1_pc.c
+//      cpa1_os_random.c transfer/cpa1_fec.c transfer/cpa1_modem.c
+//      transfer/cpa1_link.c crypto/*.c -lm -o test_cpa1_pc
 // or ctest after configuring with -DCPA1_BUILD_TESTS=ON.
 //
 // SPDX-License-Identifier: MIT
@@ -20,6 +25,8 @@
 #include "crypto/x25519.h"
 #include "crypto/random.h"
 #include "crypto/hash.h"
+#include "crypto/pake.h"
+#include "dev_v1/dev_v1.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -45,7 +52,7 @@ static size_t hx(const char* h, uint8_t* out) {
 // ------------------------------------------------------------ randomness
 // The device endpoint takes mw_random_bytes(); here a queue of fixed bytes
 // (appendix A.10) and the OS generator after it.
-static uint8_t s_fixed[64];
+static uint8_t s_fixed[128];
 static size_t s_fixed_n, s_fixed_pos;
 void mw_random_bytes(void* out, size_t len) {
     uint8_t* o = (uint8_t*)out;
@@ -129,21 +136,25 @@ static size_t channel(const chan_t* c, const int16_t* x, size_t n, size_t lead, 
 // ------------------------------------------------------------ one PC <-> device run
 typedef struct {
     cpa1_pc_t*  pc;
+    bool        v1;              // the device is firmware 0.3.39 (tests/dev_v1), else 0.3.40
     cpa1_dev_t* dev;
+    void*       dev1;
     chan_t      pd, dp;
     bool        device_on;       // the device screen "Обмен звуком" is open
-    int         user_delay;      // turns until the user presses "Совпадает"
+    int         user_delay;      // v1: turns until the user presses "Совпадает"
     int         sas_turns;
-    char        pc_sas[8], dev_sas[8];
-    // v4.4: the user types the code from the device screen into the PC
+    char        pc_sas[8];
+    char        dev_code[8];     // v2: the code on the device screen; v1: its SAS
+    // the user types the code from the device screen into the PC
     bool        type_on;         // type at all
-    int         type_delay;      // PC turns in SAS before typing
+    int         type_delay;      // v1: PC turns in SAS before typing
     int         type_turns;
     bool        type_mid;        // type during the turn, before turn_end
     int         wrong_first;     // wrong codes typed before the right one
-    int         typed_wrong;
+    int         typed_wrong, typed_right;
+    int         asked_wrong;     // v2: highest attempt number asked after «Код неверный»
     cpa1_code_res_t last_code;
-    int         sealed_before_ok;  // device got protocol-3 messages before the code was typed
+    int         sealed_before_ok;  // device got protocol-3 messages before the code was right
     int16_t*    xa; int16_t* xb; int16_t* xc;
     size_t      cap;
     void*       dev_work;
@@ -152,45 +163,85 @@ typedef struct {
     uint32_t    now_ms;
 } run_t;
 
-static void run_init(run_t* r, cpa1_pc_t* pc, chan_t pd, chan_t dp) {
+static void run_init_dev(run_t* r, cpa1_pc_t* pc, chan_t pd, chan_t dp, bool v1) {
     memset(r, 0, sizeof *r);
-    r->pc = pc; r->pd = pd; r->dp = dp; r->device_on = true; r->user_delay = 2;
+    r->pc = pc; r->pd = pd; r->dp = dp; r->device_on = true; r->user_delay = 2; r->v1 = v1;
     r->type_on = true; r->type_delay = 1; r->last_code = CPA1_CODE_NOT_NOW;
-    cpa1_dev_port_t port = {0};
-    port.handle = dev_handle;
-    r->dev = cpa1_dev_create(&port, 70);
+    if (v1) {
+        r->dev1 = dev_v1_create(dev_handle);
+    } else {
+        cpa1_dev_port_t port = {0};
+        port.handle = dev_handle;
+        r->dev = cpa1_dev_create(&port, 70);
+    }
     r->cap = cpa1_pc_max_burst() + 48000 * 3;
     r->xa = (int16_t*)malloc(r->cap * 2); r->xb = (int16_t*)malloc(r->cap * 2); r->xc = (int16_t*)malloc(r->cap * 2);
     r->dev_work = malloc(cpa1_rx_work_size());
     r->dev_blk = malloc(CPA1_MAX_BLOCKS * CPA1_DATA_PAYLOAD);
 }
+static void run_init(run_t* r, cpa1_pc_t* pc, chan_t pd, chan_t dp) { run_init_dev(r, pc, pd, dp, false); }
 
 static void run_free(run_t* r) {
-    cpa1_dev_destroy(r->dev);
+    if (r->v1) dev_v1_destroy(r->dev1); else cpa1_dev_destroy(r->dev);
     free(r->xa); free(r->xb); free(r->xc); free(r->dev_work); free(r->dev_blk);
 }
 
-// One turn. Returns cpa1_pc_turn_end().
-// The user reads the device screen and types: between turns, or (type_mid)
-// while the PC still waits for the answer, as the UI thread can.
-static void maybe_type(run_t* r, const cpa1_pc_status_t* stp) {
-    cpa1_pc_status_t st = *stp;
-    if (r->type_on && st.state == CPA1_PC_SAS && !st.code_ok && r->dev_sas[0]
-        && ++r->type_turns >= r->type_delay) {
-        if (r->typed_wrong < r->wrong_first) {
-            char bad[8];
-            memcpy(bad, r->dev_sas, 8);
-            bad[5] = (char)('0' + (bad[5] - '0' + 1 + r->typed_wrong) % 10);
-            r->typed_wrong++;
-            r->last_code = cpa1_pc_enter_code(r->pc, bad);
-        } else {
-            char spaced[16];
-            snprintf(spaced, sizeof spaced, "%.3s %.3s", r->dev_sas, r->dev_sas + 3);   // "891 803"
-            r->last_code = cpa1_pc_enter_code(r->pc, spaced);
+static const uint8_t* const* dev_masks(run_t* r) {
+    return r->v1 ? dev_v1_rx_masks(r->dev1) : cpa1_dev_rx_masks(r->dev);
+}
+static bool dev_on(run_t* r, const cpa1_rx_t* rx) {
+    return r->v1 ? dev_v1_on_burst(r->dev1, rx, r->now_ms) : cpa1_dev_on_burst(r->dev, rx, r->now_ms);
+}
+static size_t dev_build(run_t* r, int16_t* out, size_t cap) {
+    return r->v1 ? dev_v1_build(r->dev1, out, cap) : cpa1_dev_build(r->dev, out, cap);
+}
+static cpa1_status_t dev_status(run_t* r) {
+    cpa1_status_t ds;
+    cpa1_dev_status(r->dev, &ds);
+    return ds;
+}
+// The device screen after its turn: v1 - the SAS and the user's button; v2 - the code.
+static void dev_look(run_t* r) {
+    if (r->v1) {
+        char sas[8];
+        if (dev_v1_state(r->dev1, sas, NULL) == DEV_V1_SAS) {
+            memcpy(r->dev_code, sas, 8);
+            if (++r->sas_turns >= r->user_delay) dev_v1_answer(r->dev1, true);
         }
+    } else {
+        cpa1_status_t ds = dev_status(r);
+        if (ds.code[0]) memcpy(r->dev_code, ds.code, 8);
     }
 }
 
+static void type_code(run_t* r) {
+    if (r->typed_wrong < r->wrong_first) {
+        char bad[8];
+        memcpy(bad, r->dev_code, 8);
+        bad[5] = (char)('0' + (bad[5] - '0' + 1 + r->typed_wrong) % 10);
+        r->typed_wrong++;
+        r->last_code = cpa1_pc_enter_code(r->pc, bad);
+    } else {
+        char spaced[16];
+        snprintf(spaced, sizeof spaced, "%.3s %.3s", r->dev_code, r->dev_code + 3);   // "891 803"
+        r->typed_right++;
+        r->last_code = cpa1_pc_enter_code(r->pc, spaced);
+    }
+}
+
+// The user reads the device screen and types: between turns, or (type_mid)
+// while the PC still waits for the answer, as the UI thread can.
+static void maybe_type(run_t* r, const cpa1_pc_status_t* st) {
+    if (!r->type_on || !r->dev_code[0]) return;
+    if (st->state == CPA1_PC_NEED_CODE) {                                // v2
+        if (st->code_wrong && st->code_attempt > r->asked_wrong) r->asked_wrong = st->code_attempt;
+        type_code(r);
+        return;
+    }
+    if (st->state == CPA1_PC_SAS && !st->code_ok && ++r->type_turns >= r->type_delay) type_code(r);   // v1
+}
+
+// One turn. Returns cpa1_pc_turn_end() (CPA1_PC_WAIT_CODE only when nobody types).
 static int run_turn(run_t* r) {
     size_t n = cpa1_pc_build(r->pc, r->xa, r->cap);
     if (!n) return -1;
@@ -203,22 +254,17 @@ static int run_turn(run_t* r) {
         if (cpa1_find_burst(r->xb, m, 0, 0.25f, &pos, &next)) {
             static cpa1_rx_t rx;
             rx.blk_data = r->dev_blk;
-            cpa1_receive(r->xb, m, pos, cpa1_dev_rx_masks(r->dev), r->dev_work, &rx);
-            reply = cpa1_dev_on_burst(r->dev, &rx, r->now_ms);
+            cpa1_receive(r->xb, m, pos, dev_masks(r), r->dev_work, &rx);
+            reply = dev_on(r, &rx);
         }
-        cpa1_status_t ds;
-        cpa1_dev_status(r->dev, &ds);
-        if (ds.state == CPA1_S_SAS) {
-            memcpy(r->dev_sas, ds.sas, 8);
-            if (++r->sas_turns >= r->user_delay) cpa1_dev_user_answer(r->dev, true);
-        }
+        dev_look(r);
     }
     const cpa1_rx_t* got = NULL;
     bool hdr_fail = false;
     cpa1_scan_t sc;
     cpa1_pc_scan_begin(&sc);
     if (reply) {
-        size_t k = cpa1_dev_build(r->dev, r->xa, r->cap);
+        size_t k = dev_build(r, r->xa, r->cap);
         r->seconds += k / 48000.0 + 0.15;
         r->now_ms += (uint32_t)(k / 48) + 150;
         size_t c = channel(&r->dp, r->xa, k, 7200, 4000, r->xc);
@@ -245,14 +291,19 @@ static int run_turn(run_t* r) {
     cpa1_pc_status_t st;
     cpa1_pc_status(r->pc, &st);
     if (getenv("CPA1_VERBOSE"))
-        printf("    #%u st=%d A%u/C%u %.0f dBFS -> %s A%u %u blk %u bad SNR %.1f wait %d\n", st.bursts_tx, st.state,
-               st.prof_tx, st.ctrl_tx, st.level_dbfs, got ? "ans" : (reply ? "lost" : "none"),
+        printf("    #%u st=%d hs%u A%u/C%u %.0f dBFS -> %s A%u %u blk %u bad SNR %.1f wait %d\n", st.bursts_tx, st.state,
+               st.hs, st.prof_tx, st.ctrl_tx, st.level_dbfs, got ? "ans" : (reply ? "lost" : "none"),
                got ? got->data_prof : 0, got ? got->nblk : 0, got ? got->blocks_bad : 0, got ? got->snr_da : 0, w);
     if (st.sas[0]) memcpy(r->pc_sas, st.sas, 8);
     if (!st.code_ok && s_dev_msgs) r->sealed_before_ok += (int)s_dev_msgs;
     s_dev_msgs = 0;
-    if (!r->type_mid) maybe_type(r, &st);
+    if (!r->type_mid || w == CPA1_PC_WAIT_CODE) maybe_type(r, &st);
+    if (w == CPA1_PC_WAIT_CODE) {
+        cpa1_pc_status(r->pc, &st);
+        if (st.state != CPA1_PC_NEED_CODE) w = 0;           // typed: the next burst right away
+    }
     if (w > 0) { r->seconds += w / 1000.0; r->now_ms += (uint32_t)w; }
+    if (!r->v1) cpa1_dev_tick(r->dev, r->now_ms);
     return w;
 }
 
@@ -304,10 +355,27 @@ static void test_core_vectors(void) {
     CHECK(cpa1_burst_len(6, 2, 1, CPA1_NDATA) == 38400);
     CHECK(cpa1_burst_len(6, 2, 0, CPA1_NDATA) == 30720);
     CHECK(fabsf(cpa1_max_level_dbfs(70) + 9.0f) < 0.05f);
+    // A.10a: the PAKE of the firmware copy (crypto/pake.c, x25519 map)
+    uint8_t sid[20], y_pc[32], y_dev[32], g[32], Y_pc[32], Y_dev[32], i1[32], i2[32];
+    hx("44332211a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", sid);
+    hx("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", y_pc);
+    hx("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40", y_dev);
+    mw_pake_generator(g, "181136", "cpa2", sid, 20);
+    hx("4814bc834ef1198cdb2dbf9d7c6b4fff032a306c0cd8f308ef23cf251f8cd034", want);
+    CHECK_MEM(g, want, 32);
+    CHECK(mw_pake_share(Y_pc, y_pc, g) && mw_pake_share(Y_dev, y_dev, g));
+    hx("fb0f6053f1911bcefa04e3ab62978082eacf2b74fcabe4898961dbf9f4c5cc76", want);
+    CHECK_MEM(Y_pc, want, 32);
+    hx("0c951475e10b90d370df7a8ac4826931b3a25bed7f5a49560fefee5d5936e670", want);
+    CHECK_MEM(Y_dev, want, 32);
+    CHECK(mw_pake_isk(i1, y_pc, Y_dev, Y_pc, Y_dev, sid, 20) && mw_pake_isk(i2, y_dev, Y_pc, Y_pc, Y_dev, sid, 20));
+    hx("f41de4cc5cc1e25149f64e002100329c8f6ace816e5410e8841d6902c26a4e16", want);
+    CHECK_MEM(i1, want, 32);
+    CHECK_MEM(i2, want, 32);
 }
 
-static void test_session_vectors(void) {
-    printf("pc: appendix A.10 byte for byte\n");
+static void test_session_vectors_v1(void) {
+    printf("pc: appendix A.10 byte for byte (v1 device, 0.3.39)\n");
     hx("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", s_pc_fixed);
     s_pc_pos = 0;
@@ -322,6 +390,7 @@ static void test_session_vectors(void) {
     uint8_t want[128];
     const uint8_t* u;
     size_t n = cpa1_pc_debug_unsent(pc, &u);
+    // the probe of v2 IS the A.10 HELLO
     size_t wn = hx("012c000000010044332211bef15d06c9bf387202aa8645ea9db196b1cb188e38"
                    "e7b6f8978ba7868f1f8e7d056d77706331", want);
     CHECK(n == wn);
@@ -329,7 +398,7 @@ static void test_session_vectors(void) {
 
     run_t r;
     chan_t clean = {-6.0f, -90.0f};
-    run_init(&r, pc, clean, clean);
+    run_init_dev(&r, pc, clean, clean, true);
     bool reveal_seen = false, ping_seen = false;
     uint8_t ping[64], out[512];
     size_t pn = p3_build(0x01, 0x2A, (const uint8_t*)"hi", 2, ping);
@@ -347,7 +416,7 @@ static void test_session_vectors(void) {
                     "b2b86d1c7ca0a1a2a3a4a5a6a7a8a9aaabacadaeaf", want);
             CHECK(n == wn);
             CHECK_MEM(u, want, wn);
-            CHECK(st.sas[0] == 0 && st.code_tries_left == 3);   // v4.4: not shown before typing
+            CHECK(st.sas[0] == 0 && st.code_tries_left == 3 && st.hs == 1);   // not shown before typing
             reveal_seen = true;
         }
         if (st.state == CPA1_PC_READY && !ping_seen) {
@@ -368,19 +437,235 @@ static void test_session_vectors(void) {
         }
     }
     CHECK(reveal_seen && ping_seen);
-    CHECK(!strcmp(r.pc_sas, "891803") && !strcmp(r.dev_sas, "891803"));
+    CHECK(!strcmp(r.pc_sas, "891803") && !strcmp(r.dev_code, "891803"));
     run_free(&r);
     cpa1_pc_destroy(pc);
     s_fixed_n = s_fixed_pos = 0;
 }
 
-static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_fast) {
-    printf("pc<->dev: %s\n", label);
+// A.10a: HELLO v2 and CONFIRM byte for byte, the device (0.3.40) accepts it.
+static void test_session_vectors_v2(void) {
+    printf("pc: appendix A.10a byte for byte (v2 device, 0.3.40)\n");
+    hx("a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+       "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", s_pc_fixed);
+    s_pc_pos = 0;
+    // device: code 181136 (u32 LE 0x0002c390), then y_dev, then nonce_dev
+    s_fixed_n = hx("90c30200"
+                   "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+                   "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf", s_fixed);
+    s_fixed_pos = 0;
+    cpa1_pc_port_t port = {0};
+    port.random = pc_fixed_random;
+    CHECK(cpa1_pc_create_v2(&port, 70, "mwpc1", 0x11223344u, "18113") == NULL);   // 5 digits
+    s_pc_pos = 0;
+    cpa1_pc_t* pc = cpa1_pc_create_v2(&port, 70, "mwpc1", 0x11223344u, "181 136");
+    CHECK(pc != NULL);
+    if (!pc) return;
+    uint8_t want[128];
+    const uint8_t* u;
+    size_t n = cpa1_pc_debug_unsent(pc, &u);
+    size_t wn = hx("013c000000020044332211a0a1a2a3a4a5a6a7a8a9aaabacadaeaffb0f6053f1"
+                   "911bcefa04e3ab62978082eacf2b74fcabe4898961dbf9f4c5cc76056d777063"
+                   "31", want);
+    CHECK(n == wn);
+    CHECK_MEM(u, want, wn);
+    run_t r;
+    chan_t clean = {-6.0f, -90.0f};
+    run_init(&r, pc, clean, clean);
+    CHECK(!strcmp(dev_status(&r).code, "181136"));
+    bool confirm_seen = false, ready = false;
+    for (int t = 0; t < 30 && !ready; ++t) {
+        int w = run_turn(&r);
+        CHECK(w >= 0);
+        if (w < 0) break;
+        cpa1_pc_status_t st;
+        cpa1_pc_status(pc, &st);
+        n = cpa1_pc_debug_unsent(pc, &u);
+        if (!confirm_seen && st.code_ok) {
+            wn = hx("03100000009a9741f8acd36771c1d59f7d9b2e8766", want);
+            CHECK(n == wn);
+            CHECK_MEM(u, want, wn);
+            CHECK(st.state == CPA1_PC_HELLO && st.checking && st.hs == 2 && st.sas[0] == 0);
+            confirm_seen = true;
+        }
+        if (st.state == CPA1_PC_READY) ready = true;
+    }
+    CHECK(confirm_seen && ready);
+    cpa1_status_t ds = dev_status(&r);
+    CHECK(ds.state == CPA1_S_READY && ds.fails == 0 && !strcmp(ds.peer_name, "mwpc1"));
+    uint8_t m[64], out[512];
+    size_t pn = p3_build(0x01, 0x2A, (const uint8_t*)"hi", 2, m);
+    size_t k = run_call(&r, m, pn, out, sizeof out, 20);
+    CHECK(k == pn && out[9] == 0x81);
+    run_free(&r);
+    cpa1_pc_destroy(pc);
+    s_fixed_n = s_fixed_pos = 0;
+}
+
+// §10.4: the probe costs no try; the code is asked only then.
+static void test_probe(void) {
+    printf("probe: HELLO v1 -> ABORT(3) -> code -> HELLO v2 on a new link_id\n");
     cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
     CHECK(pc != NULL);
     if (!pc) return;
     run_t r;
-    run_init(&r, pc, pd, dp);
+    chan_t clean = {-6.0f, -90.0f};
+    run_init(&r, pc, clean, clean);
+    r.type_on = false;
+    char code0[8];
+    memcpy(code0, dev_status(&r).code, 8);
+    cpa1_pc_status_t st;
+    cpa1_pc_status(pc, &st);
+    uint32_t lid1 = st.link_id;
+    CHECK(st.hs == 0 && st.state == CPA1_PC_HELLO && !st.checking);
+    CHECK(cpa1_pc_enter_code(pc, code0) == CPA1_CODE_NOT_NOW);     // not asked yet
+    int w = 0;
+    for (int t = 0; t < 20 && w >= 0; ++t) w = run_turn(&r);
+    cpa1_pc_status(pc, &st);
+    CHECK(w == CPA1_PC_WAIT_CODE && st.state == CPA1_PC_NEED_CODE && st.hs == 2);
+    CHECK(st.code_attempt == 1 && !st.code_wrong && st.code_tries_left == 3);
+    float level = st.level_dbfs;
+    cpa1_status_t ds = dev_status(&r);
+    CHECK(ds.fails == 0 && !strcmp(ds.code, code0));                 // no try spent, same code
+    int16_t tmp[16];
+    CHECK(cpa1_pc_build(pc, tmp, 16) == 0);                          // nothing on the air
+    CHECK(cpa1_pc_turn_end(pc, NULL, false) == CPA1_PC_WAIT_CODE);
+    CHECK(cpa1_pc_enter_code(pc, "12 34") == CPA1_CODE_FORMAT);
+    CHECK(cpa1_pc_enter_code(pc, "1234567") == CPA1_CODE_FORMAT);
+    cpa1_pc_status(pc, &st);
+    CHECK(st.state == CPA1_PC_NEED_CODE && st.code_tries_left == 3);
+    char dashed[16];
+    snprintf(dashed, sizeof dashed, "%.3s-%.3s", code0, code0 + 3);
+    CHECK(cpa1_pc_enter_code(pc, dashed) == CPA1_CODE_CHECKING);
+    cpa1_pc_status(pc, &st);
+    CHECK(st.state == CPA1_PC_HELLO && st.checking && st.link_id != lid1 && st.level_dbfs == level);
+    const uint8_t* u;
+    size_t n = cpa1_pc_debug_unsent(pc, &u);
+    CHECK(n >= 5 + 55 && u[0] == 1 && u[5] == 2 && get32(u + 7) == st.link_id);
+    for (int t = 0; t < 20 && st.state != CPA1_PC_READY; ++t) {
+        CHECK(run_turn(&r) >= 0);
+        cpa1_pc_status(pc, &st);
+    }
+    CHECK(st.state == CPA1_PC_READY && st.code_ok && !st.checking);
+    ds = dev_status(&r);
+    CHECK(ds.state == CPA1_S_READY && ds.fails == 0 && ds.code[0] == 0);
+    CHECK(cpa1_pc_enter_code(pc, code0) == CPA1_CODE_NOT_NOW);
+    run_free(&r);
+    cpa1_pc_destroy(pc);
+}
+
+// §10.4: a wrong code - ABORT(9) without CONFIRM, the device changes its code;
+// `wrong_first` wrong codes, then the right one (or the end after 3).
+static void test_v2_wrong(int wrong, bool mid) {
+    printf("v2 code: %d wrong%s\n", wrong, mid ? ", typed mid-turn" : "");
+    cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
+    CHECK(pc != NULL);
+    if (!pc) return;
+    run_t r;
+    chan_t clean = {-6.0f, -90.0f};
+    run_init(&r, pc, clean, clean);
+    r.wrong_first = wrong;
+    r.type_mid = mid;
+    uint8_t m[64];
+    size_t n = p3_build(0x01, 7, (const uint8_t*)"ping", 4, m);
+    CHECK(cpa1_pc_send(pc, m, n));                                    // waits in the queue
+    char codes[4][8];
+    int ncodes = 0, w = 0, t = 0;
+    bool got = false;
+    cpa1_pc_status_t st;
+    for (; t < 80 && w >= 0 && !got; ++t) {
+        w = run_turn(&r);
+        cpa1_pc_status(pc, &st);
+        cpa1_status_t ds = dev_status(&r);
+        if (ds.code[0] && (ncodes == 0 || strcmp(codes[ncodes - 1], ds.code)) && ncodes < 4)
+            memcpy(codes[ncodes++], ds.code, 8);
+        uint8_t out[512];
+        while (cpa1_pc_peek(pc)) {
+            size_t k = cpa1_pc_recv(pc, out, sizeof out);
+            if (k >= 24 && out[9] == 0x81) got = true;
+        }
+    }
+    cpa1_status_t ds = dev_status(&r);
+    CHECK(r.sealed_before_ok == 0);
+    CHECK(r.asked_wrong == (wrong < 3 ? wrong + 1 : 3));
+    if (wrong < 3) {
+        CHECK(got && st.state == CPA1_PC_READY && !st.code_failed);
+        CHECK(ncodes == wrong + 1);                                    // a new code after each wrong try
+        CHECK(ds.state == CPA1_S_READY && ds.fails == 0);
+    } else {
+        CHECK(!got && w < 0 && st.code_failed && st.abort_reason == CPA1_E_CODE && !st.code_ok);
+        CHECK(st.code_tries_left == 0 && st.state == CPA1_PC_LOST);
+        CHECK(ds.locked && ds.fails == 3 && ds.abort_reason == CPA1_E_CODE);
+        CHECK(!st.last_burst);
+    }
+    printf("  %d turns, %.0f s, %d codes on the screen\n", t, r.seconds, ncodes);
+    run_free(&r);
+    cpa1_pc_destroy(pc);
+}
+
+// Cancel: before the code (nothing sent), while the code is checked (ABORT(2),
+// CONFIRM taken back), and with CONFIRM on the air (wait for CONFIRMED, then
+// SEALED{CLOSE(2)}: the device would ignore a plain ABORT).
+static void test_v2_cancel(void) {
+    printf("v2 cancel: at the code field, during the check, CONFIRM on the air\n");
+    chan_t clean = {-6.0f, -90.0f};
+    for (int k = 0; k < 3; ++k) {
+        cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "x");
+        run_t r;
+        run_init(&r, pc, clean, clean);
+        r.type_on = false;
+        int w = 0;
+        for (int t = 0; t < 20 && w >= 0; ++t) w = run_turn(&r);
+        cpa1_pc_status_t st;
+        cpa1_pc_status(pc, &st);
+        CHECK(st.state == CPA1_PC_NEED_CODE);
+        if (k == 0) {
+            cpa1_pc_close(pc, 2);
+            int16_t tmp[16];
+            CHECK(cpa1_pc_build(pc, tmp, 16) == 0);
+            cpa1_pc_status(pc, &st);
+            CHECK(st.state == CPA1_PC_ABORTED && st.abort_reason == 2 && !st.last_burst);
+            CHECK(cpa1_pc_turn_end(pc, NULL, false) < 0);
+        } else if (k == 2) {
+            CHECK(cpa1_pc_enter_code(pc, r.dev_code) == CPA1_CODE_CHECKING);
+            CHECK(run_turn(&r) >= 0);                                  // HELLO v2 out, HELLO_R back
+            r.device_on = false;
+            CHECK(run_turn(&r) >= 0);                                  // CONFIRM out, not heard
+            r.device_on = true;
+            cpa1_pc_close(pc, 2);
+            cpa1_pc_status(pc, &st);
+            CHECK(st.closing && !st.checking && !st.last_burst);
+            int w2 = 0, t = 0;
+            for (; t < 10 && w2 >= 0; ++t) w2 = run_turn(&r);
+            cpa1_pc_status(pc, &st);
+            CHECK(w2 < 0 && st.last_burst && st.abort_reason == 2 && t <= 3);
+            cpa1_status_t ds = dev_status(&r);
+            CHECK(ds.state == CPA1_S_CLOSED && ds.abort_reason == 2);
+        } else {
+            CHECK(cpa1_pc_enter_code(pc, r.dev_code) == CPA1_CODE_CHECKING);
+            CHECK(run_turn(&r) >= 0);                                  // HELLO v2 out, HELLO_R back
+            cpa1_pc_close(pc, 2);
+            CHECK(run_turn(&r) < 0);                                   // the ABORT burst, then over
+            cpa1_pc_status(pc, &st);
+            CHECK(st.state == CPA1_PC_LOST && st.abort_reason == 2 && st.last_burst);
+            cpa1_status_t ds = dev_status(&r);
+            if (ds.state != CPA1_S_ABORTED || ds.abort_reason != 2 || ds.fails != 1)
+                printf("  dev state %d reason %u fails %u\n", ds.state, ds.abort_reason, ds.fails);
+            CHECK(ds.state == CPA1_S_ABORTED && ds.abort_reason == 2 && ds.fails == 1);
+        }
+        CHECK(r.sealed_before_ok == 0);
+        run_free(&r);
+        cpa1_pc_destroy(pc);
+    }
+}
+
+static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_fast, bool v1) {
+    printf("pc<->dev%s: %s\n", v1 ? " (v1)" : "", label);
+    cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
+    CHECK(pc != NULL);
+    if (!pc) return;
+    run_t r;
+    run_init_dev(&r, pc, pd, dp, v1);
     uint8_t* buf = (uint8_t*)malloc(300000);
     uint8_t* out = (uint8_t*)malloc(300000);
     // connect: PING queues before CONFIRMED and goes out after it
@@ -388,7 +673,8 @@ static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_f
     size_t n = p3_build(0x01, 7, (const uint8_t*)"ping", 4, m);
     size_t k = run_call(&r, m, n, out, 300000, 80);
     CHECK(k == n && out[9] == 0x81);
-    CHECK(r.pc_sas[0] && !strcmp(r.pc_sas, r.dev_sas));
+    if (v1) CHECK(r.pc_sas[0] && !strcmp(r.pc_sas, r.dev_code));
+    CHECK(r.typed_right == 1 && r.sealed_before_ok == 0);
     double t_conn = r.seconds;
     // PUT 20 KB
     uint8_t* file = (uint8_t*)malloc(20000);
@@ -411,7 +697,7 @@ static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_f
     printf("  connect %.0f s, PUT 20 KB %.0f s, GET 30 KB %.0f s; A%u/C%u, rx A%u, %.0f dBFS, "
            "%u bursts, %u timeouts, %u bad blocks\n", t_conn, t_put, t_get, st.prof_tx, st.ctrl_tx,
            st.prof_rx, st.level_dbfs, st.bursts_tx, st.timeouts, st.blocks_bad);
-    CHECK(st.state == CPA1_PC_READY && st.acks_bad_tag == 0);
+    CHECK(st.state == CPA1_PC_READY && st.acks_bad_tag == 0 && st.hs == (v1 ? 1 : 2));
     if (expect_fast) CHECK(st.prof_tx >= 4);
     // disconnect: CLOSE reaches the device
     cpa1_pc_close(pc, 0);
@@ -421,12 +707,15 @@ static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_f
     if (cpa1_find_burst(r.xb, mm, 0, 0.25f, &pos, &next)) {
         static cpa1_rx_t rx;
         rx.blk_data = r.dev_blk;
-        cpa1_receive(r.xb, mm, pos, cpa1_dev_rx_masks(r.dev), r.dev_work, &rx);
-        cpa1_dev_on_burst(r.dev, &rx, r.now_ms);
+        cpa1_receive(r.xb, mm, pos, dev_masks(&r), r.dev_work, &rx);
+        dev_on(&r, &rx);
     }
-    cpa1_status_t ds;
-    cpa1_dev_status(r.dev, &ds);
-    CHECK(ds.state == CPA1_S_CLOSED);
+    if (v1) {
+        char sas[8];
+        CHECK(dev_v1_state(r.dev1, sas, NULL) == DEV_V1_CLOSED);
+    } else {
+        CHECK(dev_status(&r).state == CPA1_S_CLOSED);
+    }
     free(file); free(buf); free(out);
     run_free(&r);
     cpa1_pc_destroy(pc);
@@ -447,7 +736,7 @@ static void test_not_heard(void) {
     }
     cpa1_pc_status_t st;
     cpa1_pc_status(pc, &st);
-    CHECK(w < 0 && st.state == CPA1_PC_LOST && st.lost_reason == CPA1_PC_LOST_NOT_HEARD);
+    CHECK(w < 0 && st.state == CPA1_PC_LOST && st.lost_reason == CPA1_PC_LOST_NOT_HEARD && st.hs == 0);
     // -36 -> -30 -> -24 -> -18 -> -12, then the ladder, never above -12 before the code
     CHECK(fabsf(lv[0] + 30.0f) < 0.01f && fabsf(lv[3] + 12.0f) < 0.01f && fabsf(lv[8] + 12.0f) < 0.01f);
     CHECK(st.prof_tx == 0 && st.ctrl_tx == 0);
@@ -479,40 +768,40 @@ static void test_forged_ack(void) {
     cpa1_pc_destroy(pc);
 }
 
-// v4.4 §10.1: format, constant-time compare, one wrong then right.
-static void test_code_entry(void) {
-    printf("code entry: format, wrong once, right\n");
+// v1 (§10.7, old firmware): format, constant-time compare, one wrong then right.
+static void test_code_entry_v1(void) {
+    printf("v1 code entry: format, wrong once, right\n");
     cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
     CHECK(pc != NULL);
     if (!pc) return;
     CHECK(cpa1_pc_enter_code(pc, "123456") == CPA1_CODE_NOT_NOW);   // no keys yet
     run_t r;
     chan_t clean = {-6.0f, -90.0f};
-    run_init(&r, pc, clean, clean);
+    run_init_dev(&r, pc, clean, clean, true);
     r.type_on = false;
     r.user_delay = 1000;                                      // the device waits
     cpa1_pc_status_t st;
     for (int t = 0; t < 40; ++t) {
         CHECK(run_turn(&r) >= 0);
         cpa1_pc_status(pc, &st);
-        if (st.state == CPA1_PC_SAS && r.dev_sas[0]) break;
+        if (st.state == CPA1_PC_SAS && r.dev_code[0]) break;
     }
-    CHECK(st.state == CPA1_PC_SAS && st.sas[0] == 0);
+    CHECK(st.state == CPA1_PC_SAS && st.sas[0] == 0 && st.hs == 1);
     CHECK(cpa1_pc_enter_code(pc, "12 34") == CPA1_CODE_FORMAT);
     CHECK(cpa1_pc_enter_code(pc, "1234567") == CPA1_CODE_FORMAT);
     char bad[8];
-    memcpy(bad, r.dev_sas, 8);
+    memcpy(bad, r.dev_code, 8);
     bad[0] = (char)('0' + (bad[0] - '0' + 5) % 10);
     CHECK(cpa1_pc_enter_code(pc, bad) == CPA1_CODE_WRONG);
     cpa1_pc_status(pc, &st);
     CHECK(st.code_tries_left == 2 && st.sas[0] == 0 && !st.code_ok);
     char dashed[16];
-    snprintf(dashed, sizeof dashed, "%.3s-%.3s", r.dev_sas, r.dev_sas + 3);
+    snprintf(dashed, sizeof dashed, "%.3s-%.3s", r.dev_code, r.dev_code + 3);
     CHECK(cpa1_pc_enter_code(pc, dashed) == CPA1_CODE_OK);
     cpa1_pc_status(pc, &st);
-    CHECK(st.code_ok && !strcmp(st.sas, r.dev_sas));
+    CHECK(st.code_ok && !strcmp(st.sas, r.dev_code));
     CHECK(st.state == CPA1_PC_SAS);                           // CONFIRMED not yet
-    CHECK(cpa1_pc_enter_code(pc, r.dev_sas) == CPA1_CODE_NOT_NOW);
+    CHECK(cpa1_pc_enter_code(pc, r.dev_code) == CPA1_CODE_NOT_NOW);
     r.user_delay = 0;                                         // now the user presses on the device
     for (int t = 0; t < 20 && st.state != CPA1_PC_READY; ++t) {
         CHECK(run_turn(&r) >= 0);
@@ -523,15 +812,15 @@ static void test_code_entry(void) {
     cpa1_pc_destroy(pc);
 }
 
-// 3 wrong codes: ABORT(2), no SEALED from the PC, the device leaves the code screen.
-static void test_code_wrong3(bool mid) {
-    printf("code entry: 3 wrong -> ABORT(2)%s\n", mid ? ", typed mid-turn" : "");
+// v1: 3 wrong codes: ABORT(2), no SEALED from the PC, the device leaves the code screen.
+static void test_code_wrong3_v1(bool mid) {
+    printf("v1 code entry: 3 wrong -> ABORT(2)%s\n", mid ? ", typed mid-turn" : "");
     cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
     CHECK(pc != NULL);
     if (!pc) return;
     run_t r;
     chan_t clean = {-6.0f, -90.0f};
-    run_init(&r, pc, clean, clean);
+    run_init_dev(&r, pc, clean, clean, true);
     r.user_delay = 1000;
     r.wrong_first = 3;
     r.type_mid = mid;
@@ -545,23 +834,22 @@ static void test_code_wrong3(bool mid) {
     CHECK(r.typed_wrong == 3 && r.last_code == CPA1_CODE_FAILED);
     CHECK(w < 0 && st.code_failed && st.abort_reason == 2 && !st.code_ok && st.sas[0] == 0);
     CHECK(r.sealed_before_ok == 0);
-    cpa1_status_t ds;
-    cpa1_dev_status(r.dev, &ds);
-    CHECK(ds.state == CPA1_S_ABORTED);
+    char sas[8];
+    CHECK(dev_v1_state(r.dev1, sas, NULL) == DEV_V1_ABORTED);
     CHECK(st.last_burst);                                     // the ABORT burst was built
     run_free(&r);
     cpa1_pc_destroy(pc);
 }
 
-// The user presses «Совпадает» first: the PC holds commands until the code is typed.
-static void test_code_after_confirmed(void) {
-    printf("code entry: CONFIRMED first, commands only after typing\n");
+// v1: the user presses «Совпадает» first: the PC holds commands until the code is typed.
+static void test_code_after_confirmed_v1(void) {
+    printf("v1 code entry: CONFIRMED first, commands only after typing\n");
     cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
     CHECK(pc != NULL);
     if (!pc) return;
     run_t r;
     chan_t clean = {-6.0f, -90.0f};
-    run_init(&r, pc, clean, clean);
+    run_init_dev(&r, pc, clean, clean, true);
     r.user_delay = 1;
     r.type_delay = 8;
     uint8_t m[64], out[512];
@@ -590,18 +878,26 @@ static void test_code_after_confirmed(void) {
 
 int main(void) {
     if (!cpa1_modem_init()) { printf("modem init failed\n"); return 1; }
-    test_code_entry();
-    test_code_wrong3(false);
-    test_code_wrong3(true);
-    test_code_after_confirmed();
     test_core_vectors();
-    test_session_vectors();
+    test_session_vectors_v2();
+    test_session_vectors_v1();
+    test_probe();
+    test_v2_wrong(1, false);
+    test_v2_wrong(2, true);
+    test_v2_wrong(3, false);
+    test_v2_wrong(3, true);
+    test_v2_cancel();
+    test_code_entry_v1();
+    test_code_wrong3_v1(false);
+    test_code_wrong3_v1(true);
+    test_code_after_confirmed_v1();
     test_forged_ack();
     test_not_heard();
     chan_t near_q = {-6.0f, -75.0f}, mid = {-20.0f, -62.0f}, far = {-30.0f, -52.0f};
-    test_exchange("near, quiet room", near_q, near_q, true);
-    test_exchange("0.5 m, room", mid, mid, false);
-    test_exchange("1 m, noisy room", far, far, false);
+    test_exchange("near, quiet room", near_q, near_q, true, false);
+    test_exchange("0.5 m, room", mid, mid, false, false);
+    test_exchange("1 m, noisy room", far, far, false, false);
+    test_exchange("0.5 m, room", mid, mid, false, true);
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

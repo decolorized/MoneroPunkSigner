@@ -79,7 +79,7 @@ AudioConnectDialog::AudioConnectDialog(QWidget *parent)
     m_code->setAlignment(Qt::AlignCenter);
     m_code->setTextInteractionFlags(Qt::NoTextInteraction);
     lay->addWidget(m_code);
-    // v4.4: код вводится здесь с экрана устройства
+    // код вводится здесь с экрана устройства (v2 — до рукопожатия, §10.4)
     m_codeRow = new QWidget(this);
     auto *codeLay = new QHBoxLayout(m_codeRow);
     codeLay->setContentsMargins(0, 0, 0, 0);
@@ -179,7 +179,7 @@ void AudioConnectDialog::onConnectClicked()
 {
     AudioLink *link = AudioLink::instance();
     const AudioLink::State s = link->state();
-    if (s == AudioLink::Calling || s == AudioLink::Code || s == AudioLink::Ready) {
+    if (s == AudioLink::Calling || s == AudioLink::Code || s == AudioLink::Ready || s == AudioLink::Checking) {
         m_btn->setEnabled(false);
         link->disconnectLink();
         m_btn->setEnabled(true);
@@ -252,6 +252,11 @@ void AudioConnectDialog::onCodeEntered()
         m_codeNote = tr("Type the 6 digits shown on the device screen.");
         m_codeEdit->setFocus();
         break;
+    case AudioLink::CodeChecking:          // v2: итог придёт состоянием
+        m_codeNote.clear();
+        m_codeRow->hide();
+        m_codeEdit->clear();
+        break;
     case AudioLink::CodeNotNow:
         break;
     }
@@ -261,7 +266,8 @@ void AudioConnectDialog::onCodeEntered()
 void AudioConnectDialog::onStateChanged(int state)
 {
     AudioLink *link = AudioLink::instance();
-    const bool active = state == AudioLink::Calling || state == AudioLink::Code || state == AudioLink::Ready;
+    const bool active = state == AudioLink::Calling || state == AudioLink::Code || state == AudioLink::Ready
+                        || state == AudioLink::Checking;
     m_btn->setText(state == AudioLink::Ready ? tr("Disconnect") : active ? tr("Cancel") : tr("Connect"));
     if (state != AudioLink::Code) {
         m_codeRow->hide();
@@ -278,9 +284,24 @@ void AudioConnectDialog::onStateChanged(int state)
         m_status->setText(tr("Calling the device…"));
         break;
     case AudioLink::Code: {
-        // v4.4: свой код не показываем, пока его не ввели верно (§10.1)
         const AudioLink::Stats s = link->stats();
-        if (!s.codeOk) {
+        if (s.hs == 2) {
+            // v2 (§10.4, §14 п. 5): код вводят до рукопожатия, проверяет устройство
+            m_code->clear();
+            const bool wasHidden = m_codeRow->isHidden();
+            m_codeRow->show();
+            if (wasHidden)
+                m_codeEdit->setFocus();
+            QString text = s.codeWrong
+                ? tr("The code is wrong. Type the new code from the device screen (attempt %1 of 3).")
+                      .arg(s.codeAttempt)
+                : tr("Type the 6-digit code shown on the device screen («Code for PC»).");
+            if (!m_codeNote.isEmpty())
+                text = m_codeNote + QStringLiteral("\n") + text;
+            m_codeText->setText(text);
+            m_status->setText(tr("The device answered. Waiting for the code…"));
+        } else if (!s.codeOk) {
+            // v1 (старая прошивка): свой код не показываем, пока его не ввели верно
             m_code->clear();
             const bool wasHidden = m_codeRow->isHidden();
             m_codeRow->show();
@@ -300,6 +321,17 @@ void AudioConnectDialog::onStateChanged(int state)
             m_codeText->setText(tr("The code is correct. Press «Совпадает» ON THE DEVICE."));
             m_status->setText(tr("Waiting for the confirmation on the device…"));
         }
+        break;
+    }
+    case AudioLink::Checking: {
+        const AudioLink::Stats s = link->stats();
+        m_code->clear();
+        m_codeRow->hide();
+        m_codeText->setText(s.codeWrong && !s.codeOk
+                                ? tr("The code is wrong. Telling the device…")
+                                : QString());
+        m_status->setText(s.codeWrong && !s.codeOk ? tr("The device will show a new code.")
+                                                   : tr("Checking the code…"));
         break;
     }
     case AudioLink::Ready:
@@ -358,15 +390,16 @@ void AudioConnectDialog::refresh()
     AudioLink *link = AudioLink::instance();
     const AudioLink::Stats s = link->stats();
     // текст про код зависит от «Совпадает» на устройстве (devConfirmed)
-    if (s.state == AudioLink::Code) {
+    if (s.state == AudioLink::Code || s.state == AudioLink::Checking) {
         static thread_local bool inRefresh = false;
         if (!inRefresh) {
             inRefresh = true;
-            onStateChanged(AudioLink::Code);
+            onStateChanged(s.state);
             inRefresh = false;
         }
     }
-    const bool active = s.state == AudioLink::Calling || s.state == AudioLink::Code || s.state == AudioLink::Ready;
+    const bool active = s.state == AudioLink::Calling || s.state == AudioLink::Code || s.state == AudioLink::Ready
+                        || s.state == AudioLink::Checking;
     m_level->setValue(active ? qBound(0, int(s.inputDbfs + 60.0f), 60) : 0);
     if (!active) {
         m_details->clear();
