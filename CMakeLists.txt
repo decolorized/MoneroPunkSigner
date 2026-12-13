@@ -26,6 +26,7 @@ option(PLATFORM_INSTALLER "Built-in updater fetches installer (windows-only)" OF
 option(USE_DEVICE_TREZOR "Trezor support compilation" ON)
 option(WITH_SCANNER "Enable webcam QR scanner" ON)
 option(WITH_AUDIO_LINK "ColdPunk sound link (CPA1, needs Qt Multimedia)" ON)
+option(WITH_BLE_LINK "ColdPunk Bluetooth LE link (CPB1; Qt Bluetooth optional, else helper process)" ON)
 option(STACK_TRACE "Dump stack trace on crash (Linux only)" OFF)
 
 # internal configuration options

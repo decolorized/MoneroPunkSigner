@@ -36,6 +36,12 @@
 #include "AudioTransport.h"
 #include "utils/AudioConfig.h"
 #endif
+#ifdef FEATHER_HAVE_BLE
+#include <QMenu>
+#include "BleConnectDialog.h"
+#include "BleTransport.h"
+#include "utils/BleConfig.h"
+#endif
 
 PageWalletRestoreKeys::PageWalletRestoreKeys(WizardFields *fields, QWidget *parent)
     : QWizardPage(parent)
@@ -101,18 +107,24 @@ PageWalletRestoreKeys::PageWalletRestoreKeys(WizardFields *fields, QWidget *pare
                               "ColdPunk device over USB (confirm on the device)");
     ui->horizontalLayout_2->insertWidget(ui->horizontalLayout_2->indexOf(ui->btn_scanUR) + 1,
                                          m_btnColdPunk);
-#if defined(FEATHER_HAVE_AUDIO)
-    // Два способа: кабель или звуковой линк (код сверяется при подключении).
+#if defined(FEATHER_HAVE_AUDIO) || defined(FEATHER_HAVE_BLE)
+    // Несколько способов: кабель, звуковой линк, Bluetooth (код с экрана
+    // устройства вводится при подключении).
     {
         m_btnColdPunk->setToolTip("Get the primary address and the private view key from the "
-                                  "ColdPunk device over USB or by sound (confirm on the device)");
+                                  "ColdPunk device over USB, by sound or by Bluetooth (confirm on the device)");
         auto *menu = new QMenu(m_btnColdPunk);
-        menu->addAction("Over USB cable", this, [this] { requestFromColdPunk(false); });
-        menu->addAction("By sound…", this, [this] { requestFromColdPunk(true); });
+        menu->addAction("Over USB cable", this, [this] { requestFromColdPunk(ViaUsb); });
+#ifdef FEATHER_HAVE_AUDIO
+        menu->addAction("By sound…", this, [this] { requestFromColdPunk(ViaSound); });
+#endif
+#ifdef FEATHER_HAVE_BLE
+        menu->addAction("By Bluetooth…", this, [this] { requestFromColdPunk(ViaBle); });
+#endif
         m_btnColdPunk->setMenu(menu);
     }
 #elif defined(FEATHER_HAVE_HID)
-    connect(m_btnColdPunk, &QPushButton::clicked, this, [this] { requestFromColdPunk(false); });
+    connect(m_btnColdPunk, &QPushButton::clicked, this, [this] { requestFromColdPunk(ViaUsb); });
 #else
     m_btnColdPunk->setEnabled(false);
     m_btnColdPunk->setToolTip("Feather was built without HID support.");
@@ -132,8 +144,11 @@ void PageWalletRestoreKeys::setColdPunkBusy(bool busy) {
     }
 }
 
-void PageWalletRestoreKeys::requestFromColdPunk(bool viaSound) {
+void PageWalletRestoreKeys::requestFromColdPunk(int via) {
+    const bool viaSound = via == ViaSound;
+    const bool viaBle = via == ViaBle;
     Q_UNUSED(viaSound);
+    Q_UNUSED(viaBle);
 #ifdef FEATHER_HAVE_HID
     if (m_hidOp) return;
 
@@ -141,6 +156,13 @@ void PageWalletRestoreKeys::requestFromColdPunk(bool viaSound) {
     if (viaSound) {
         installAudioConfig();
         if (!MwAudio::AudioConnectDialog::ensureConnected(this))
+            return;
+    }
+#endif
+#ifdef FEATHER_HAVE_BLE
+    if (viaBle) {
+        installBleConfig();
+        if (!MwBle::BleConnectDialog::ensureConnected(this))
             return;
     }
 #endif
@@ -227,6 +249,11 @@ void PageWalletRestoreKeys::requestFromColdPunk(bool viaSound) {
 #ifdef FEATHER_HAVE_AUDIO
     if (viaSound)
         started = m_hidOp->start([] { return std::make_unique<MwAudio::AudioTransport>(); });
+    else
+#endif
+#ifdef FEATHER_HAVE_BLE
+    if (viaBle)
+        started = m_hidOp->start([] { return std::make_unique<MwBle::BleTransport>(); });
     else
 #endif
         started = m_hidOp->start();

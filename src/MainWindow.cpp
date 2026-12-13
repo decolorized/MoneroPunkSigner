@@ -51,10 +51,15 @@
 #ifdef FEATHER_HAVE_AUDIO
 #include "AudioConnectDialog.h"
 #endif
+#ifdef FEATHER_HAVE_BLE
+#include "BleConnectDialog.h"
+#include "BleLink.h"
+#endif
 #ifdef FEATHER_HAVE_HID
 #include "dialog/ColdPunkVerifyDialog.h"
 #endif
 #include "utils/AudioConfig.h"
+#include "utils/BleConfig.h"
 
 #ifdef CHECK_UPDATES
 #include "utils/updater/UpdateDialog.h"
@@ -402,6 +407,20 @@ void MainWindow::initMenu() {
         ui->menuTools->insertAction(ui->actionKeyImageSync, actionAudio);
         connect(actionAudio, &QAction::triggered, this, [this] {
             MwAudio::AudioConnectDialog dialog(this);
+            dialog.exec();
+        });
+    }
+#endif
+
+#ifdef FEATHER_HAVE_BLE
+    // Bluetooth-линк с ColdPunk (CPB1): одна сессия на всё приложение, код с
+    // экрана устройства вводится один раз при подключении.
+    {
+        installBleConfig();
+        auto *actionBle = new QAction("Connect ColdPunk by Bluetooth…", this);
+        ui->menuTools->insertAction(ui->actionKeyImageSync, actionBle);
+        connect(actionBle, &QAction::triggered, this, [this] {
+            MwBle::BleConnectDialog dialog(this);
             dialog.exec();
         });
     }

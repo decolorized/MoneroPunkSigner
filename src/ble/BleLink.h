@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-FileCopyrightText: The Feather Wallet Project
+//
+// BleLink — линк CPB1 по Bluetooth LE с ColdPunk (ColdPunk
+// tools/docs/ble_link.md v1.3, ble_client.md v1.1).
+//
+// Один на всё приложение (instance()), живёт в UI-потоке: радио (BleRadio)
+// требует цикла событий Qt. Поиск -> выбор имени -> соединение без
+// сопряжения -> HELLO/HELLO_R/REVEAL -> пользователь ВВОДИТ 6 цифр с экрана
+// устройства (свой код ПК не показывает до верного ввода, 3 попытки, §8.4) и
+// нажимает «Совпадает» на устройстве -> READY. Дальше сессия живёт до
+// «Отключить», обрыва или 9 минут без действий (T_IDLE_CLOSE); любые операции
+// протокола 3 (HidOperation, мастер) идут через BleTransport поверх неё.
+//
+// Протокол (кадры, кредиты, записи, ключи, SEALED) — C-ядро src/cpb1/cpb1_pc.c.
+// sendMessage()/takeMessage() можно звать из любого потока (BleTransport
+// работает в потоке операции).
+
+#ifndef FEATHER_MWBLELINK_H
+#define FEATHER_MWBLELINK_H
+
+#include <QByteArray>
+#include <QList>
+#include <QObject>
+#include <QString>
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+
+#include "BleRadio.h"
+#include "ITransport.h"
+
+struct cpb1_pc;   // src/cpb1/cpb1_pc.h
+class QTimer;
+
+namespace MwBle {
+
+class BleLink : public QObject
+{
+    Q_OBJECT
+
+public:
+    enum State {
+        Idle = 0,       // радио не занято
+        Scanning,       // поиск, список устройств обновляется
+        Connecting,     // соединение, INFO, подписка TX, HELLO -> HELLO_R
+        Code,           // ввести код с экрана устройства + «Совпадает» на устройстве
+        Ready,          // сессия подтверждена, канал зашифрован
+        Lost,           // обрыв / ошибка / сессия закрыта (lastError())
+    };
+    Q_ENUM(State)
+
+    struct Device {
+        QString name;          // «ColdPunk 1A2B-3C4D»
+        QString handle;        // для BleRadio::open()
+        int     rssi = -100;
+        qint64  lastSeenMs = 0;
+        bool    duplicate = false;   // то же имя с другого адреса (§4.1): сверять код внимательно
+    };
+
+    struct Stats {
+        State   state = Idle;
+        QString code;                 // «791 840», только после верного ввода
+        bool    codeOk = false;
+        bool    devConfirmed = false; // на устройстве нажали «Совпадает»
+        int     codeTriesLeft = 3;
+        int     codeSecondsLeft = 0;  // до T_CODE
+        QString deviceName, deviceId; // из HELLO_R / CONFIRMED
+        int     mtu = 23;
+        bool    rxProgress = false; quint32 rxDone = 0, rxTotal = 0;   // §7.2, байты сообщения
+        bool    txProgress = false; quint32 txDone = 0, txTotal = 0;
+        quint64 bytesTx = 0, bytesRx = 0;
+        quint32 framesTx = 0, framesRx = 0;
+        double  kBps = 0.0;           // КБ/с за последние ~2 с
+        QString radio;                // «Qt Bluetooth» / «helper …»
+    };
+
+    static BleLink *instance();
+
+    // Поиск (UI-поток). Радио переходит к линку (одно на приложение).
+    bool startScan(std::unique_ptr<BleRadio> radio, QString *error);
+    void stopScan();
+    QList<Device> devices() const;
+
+    // Соединиться с устройством из devices(). programName — до 32 ASCII,
+    // его покажет устройство рядом с кодом.
+    bool connectTo(const Device &dev, const QString &programName, QString *error);
+    // «Отключить» / «Отмена»: после READY SEALED{CLOSE(0)}, до — ABORT(2);
+    // через ≤ 300 мс разрыв (ble_client.md §7).
+    void disconnectLink();
+
+    // Код с экрана устройства (§8.4). Пробелы и прочее игнорируются.
+    enum CodeResult { CodeOk = 0, CodeWrong, CodeFailed, CodeFormat, CodeNotNow };
+    CodeResult enterCode(const QString &typed, int *triesLeft = nullptr);
+
+    State   state() const { return State(m_state.load()); }
+    bool    isReady() const { return state() == Ready; }
+    QString code() const;
+    QString lastError() const;
+    QString describe() const;
+    Stats   stats() const;
+
+    // --- для BleTransport (любой поток) -----------------------------------
+    bool sendMessage(const QByteArray &msg);
+    MwLink::RecvStatus takeMessage(QByteArray *out, int waitMs);
+    void dropMessages();
+    bool busy() const { return m_busy.load(); }
+    int  outstanding() const { return m_outstanding.load(); }
+    qint64 msSinceActivity() const;
+
+    static constexpr int kConnectTimeoutMs = 15000;       // T_CONNECT
+    static constexpr int kIdleCloseMs = 9 * 60 * 1000;    // T_IDLE_CLOSE
+    static constexpr int kDeviceGoneMs = 10000;           // строка списка без рекламы
+
+signals:
+    void stateChanged(int state);
+    void devicesChanged();
+    void codeRequested();
+    void codeAccepted(const QString &code);
+    void statsChanged();
+    void linkLost(const QString &reason);
+    void scanProblem(const QString &text);
+
+private slots:
+    void pump();
+    void onTimer();
+
+private:
+    explicit BleLink(QObject *parent = nullptr);
+    ~BleLink() override;
+
+    void setState(State s);
+    void fail(const QString &why);
+    void endSession(const QString &why, bool normal);
+    void onSeen(const QString &name, const QString &handle, int rssi);
+    void onOpened(int mtu, const QByteArray &info);
+    void onFrame(const QByteArray &frame);
+    void onRadioClosed(const QString &why);
+    void updateStats();
+    void markDuplicates();
+    QString endText() const;
+
+    std::unique_ptr<BleRadio> m_radio;
+    QTimer *m_timer = nullptr;
+    QList<Device> m_devices;
+    Device  m_chosen;
+    QByteArray m_program;
+    qint64  m_connectStart = 0;
+    qint64  m_codeStart = 0;
+    qint64  m_lastUse = 0;
+    bool    m_closing = false;        // наш «Отключить»: ждём, пока уйдут кадры
+    qint64  m_closeDeadline = 0;
+    bool    m_codeAsked = false;
+
+    mutable std::mutex m_pcMx;        // ядро (UI-поток и поток операции)
+    ::cpb1_pc *m_pc = nullptr;
+
+    std::atomic_int    m_state{Idle};
+    std::atomic_bool   m_busy{false};
+    std::atomic_int    m_outstanding{0};
+    std::atomic<qint64> m_lastActivity{0};
+
+    mutable std::mutex      m_mx;     // всё ниже
+    std::condition_variable m_cv;
+    std::deque<QByteArray>  m_in;
+    Stats   m_stats;
+    QString m_code, m_error;
+    struct Sample { qint64 ms; quint64 bytes; };
+    std::deque<Sample> m_speed;
+};
+
+} // namespace MwBle
+
+#endif // FEATHER_MWBLELINK_H

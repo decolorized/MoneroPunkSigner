@@ -149,6 +149,11 @@ public:
         audioInputDevice,
         audioOutputDevice,
         audioMaxVolume,      // percent, 10..100
+
+        // ColdPunk Bluetooth link (see src/ble, utils/BleConfig)
+        bleBackend,          // 0 auto, 1 Qt Bluetooth, 2 helper
+        bleHelperCommand,    // helper process command line (ble_client.md §5.6)
+        bleFastWrites,       // Write Without Response (Qt Bluetooth)
     };
 
     enum PrivacyLevel {

@@ -136,6 +136,10 @@ static const QHash<Config::ConfigKey, ConfigDirective> configStrings = {
         {Config::audioInputDevice, {QS("audioInputDevice"), ""}},
         {Config::audioOutputDevice, {QS("audioOutputDevice"), ""}},
         {Config::audioMaxVolume, {QS("audioMaxVolume"), 70}},
+
+        {Config::bleBackend, {QS("bleBackend"), 0}},
+        {Config::bleHelperCommand, {QS("bleHelperCommand"), ""}},
+        {Config::bleFastWrites, {QS("bleFastWrites"), false}},
 };
 
 

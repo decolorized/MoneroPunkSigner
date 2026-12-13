@@ -22,7 +22,11 @@
 #include "widgets/NetworkProxyWidget.h"
 #include "utils/ColorScheme.h"
 #include "utils/AudioConfig.h"
+#include "utils/BleConfig.h"
 
+#ifdef FEATHER_HAVE_BLE
+#include "BleSettingsWidget.h"
+#endif
 #ifdef FEATHER_HAVE_AUDIO
 #include "AudioSettingsWidget.h"
 #endif
@@ -60,15 +64,23 @@ Settings::Settings(Nodes *nodes, QWidget *parent)
     new QListWidgetItem(icons()->icon(connectIcon), "Plugins", ui->selector, Pages::PLUGINS);
     new QListWidgetItem(icons()->icon("settings_disabled_32px.png"), "Misc", ui->selector, Pages::MISC);
 
-#ifdef FEATHER_HAVE_AUDIO
-    // [ColdPunk] звуковой линк: страница строится в коде, не в .ui.
+#if defined(FEATHER_HAVE_AUDIO) || defined(FEATHER_HAVE_BLE)
+    // [ColdPunk] звуковой и Bluetooth-линк: страница строится в коде, не в .ui.
     {
-        installAudioConfig();
         auto *page = new QWidget(this);
         auto *layout = new QVBoxLayout(page);
-        auto *title = new QLabel("<b>ColdPunk sound link</b>", page);
-        layout->addWidget(title);
-        layout->addWidget(new MwAudio::AudioSettingsWidget(page), 1);
+#ifdef FEATHER_HAVE_AUDIO
+        installAudioConfig();
+        layout->addWidget(new QLabel("<b>ColdPunk sound link</b>", page));
+        layout->addWidget(new MwAudio::AudioSettingsWidget(page));
+#endif
+#ifdef FEATHER_HAVE_BLE
+        installBleConfig();
+        layout->addSpacing(12);
+        layout->addWidget(new QLabel("<b>ColdPunk Bluetooth link</b>", page));
+        layout->addWidget(new MwBle::BleSettingsWidget(page));
+#endif
+        layout->addStretch(1);
         const int pageIndex = ui->stackedWidget->addWidget(page);
         new QListWidgetItem(icons()->icon("nw_32px.png"), "ColdPunk", ui->selector, pageIndex);
     }

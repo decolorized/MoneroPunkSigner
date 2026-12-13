@@ -46,8 +46,9 @@ private:
     void setHidState(bool busy,
                      const QString &note = {},
                      bool success = false);
-    bool isHidMode() const;     // USB или «по звуку»: один и тот же сценарий
+    bool isHidMode() const;     // USB, «по звуку» или Bluetooth: один и тот же сценарий
     bool isAudioMode() const;   // способ «по звуку» (звуковой линк ColdPunk)
+    bool isBleMode() const;     // способ «по Bluetooth» (линк CPB1 ColdPunk)
     // Статус на странице; при обмене по звуку добавляет строку прогресса.
     void showHidNote(const QString &note);
 #endif
@@ -63,6 +64,7 @@ private:
     QString               m_hidError;
     QString               m_hidNote;
     bool                  m_viaAudio = false;
+    bool                  m_viaBle = false;
 #endif
 };
 

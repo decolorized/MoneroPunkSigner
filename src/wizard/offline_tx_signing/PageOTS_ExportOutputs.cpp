@@ -12,6 +12,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QStandardItemModel>
 
 #include <memory>
 
@@ -32,10 +33,19 @@ using MwLink::HidOperation;
 #include "utils/AudioConfig.h"
 #endif
 
+#ifdef FEATHER_HAVE_BLE
+#include "BleConnectDialog.h"
+#include "BleLink.h"
+#include "BlePrefs.h"
+#include "BleTransport.h"
+#include "utils/BleConfig.h"
+#endif
+
 static constexpr int kMethodQr   = 0;
 static constexpr int kMethodFile = 1;
 static constexpr int kMethodHid  = 2;
 static constexpr int kMethodAudio = 3;   // «по звуку»: пункт добавляется из кода
+static constexpr int kMethodBle   = 4;   // «по Bluetooth»: пункт добавляется из кода
 
 static constexpr int kStackQr   = 0;
 static constexpr int kStackFile = 1;
@@ -69,6 +79,23 @@ PageOTS_ExportOutputs::PageOTS_ExportOutputs(QWidget *parent, Wallet *wallet)
     });
 #endif
 
+#ifdef FEATHER_HAVE_BLE
+    // Тот же сценарий по Bluetooth LE (линк CPB1). Индексы способов
+    // постоянные (сохраняются в конфиге): без звука пункт 3 — заглушка.
+    if (ui->combo_method->count() == kMethodAudio) {
+        ui->combo_method->addItem("Sound (not in this build)");
+        if (auto *model = qobject_cast<QStandardItemModel *>(ui->combo_method->model()))
+            if (auto *item = model->item(kMethodAudio))
+                item->setEnabled(false);
+    }
+    if (ui->combo_method->count() == kMethodBle)
+        ui->combo_method->addItem("Bluetooth (ColdPunk)");
+    connect(MwBle::BleLink::instance(), &MwBle::BleLink::statsChanged, this, [this] {
+        if (m_hidBusy && m_viaBle)
+            showHidNote(m_hidNote);
+    });
+#endif
+
     m_check_exportAll->setText("Export all outputs");
     ui->layout_extra->addWidget(m_check_exportAll);
     connect(m_check_exportAll, &QCheckBox::toggled,
@@ -91,11 +118,17 @@ void PageOTS_ExportOutputs::onMethodChanged(int index)
     conf()->set(Config::offlineTxSigningMethod, index);
 
     switch (index) {
+        case kMethodBle:
         case kMethodAudio:
         case kMethodHid:
             ui->stackedWidget->setCurrentIndex(kStackHid);
-            ui->btn_export->setText(index == kMethodAudio ? "Send by sound" : "Send via HID");
-            ui->label_hid_instructions->setText(index == kMethodAudio
+            ui->btn_export->setText(index == kMethodBle ? "Send by Bluetooth" : index == kMethodAudio ? "Send by sound" : "Send via HID");
+            ui->label_hid_instructions->setText(index == kMethodBle
+                ? QStringLiteral("Send the file to ColdPunk by Bluetooth (Tools → Connect ColdPunk by Bluetooth…). "
+                                 "If Bluetooth is not connected yet, the connection window opens first: "
+                                 "type the code from the device screen.\n"
+                                 "Confirm the operation on the device when prompted.")
+                : index == kMethodAudio
                 ? QStringLiteral("Send the file to ColdPunk by sound (Tools → Connect ColdPunk by sound…). "
                                  "If the sound link is not connected yet, the connection window opens first.\n"
                                  "Confirm the operation on the device when prompted.")
@@ -181,7 +214,12 @@ static bool confirmKeyImageImport(QWidget *parent)
 bool PageOTS_ExportOutputs::isHidMode() const
 {
     const int index = ui->combo_method->currentIndex();
-    return index == kMethodHid || index == kMethodAudio;
+    return index == kMethodHid || index == kMethodAudio || index == kMethodBle;
+}
+
+bool PageOTS_ExportOutputs::isBleMode() const
+{
+    return ui->combo_method->currentIndex() == kMethodBle;
 }
 
 bool PageOTS_ExportOutputs::isAudioMode() const
@@ -198,6 +236,13 @@ void PageOTS_ExportOutputs::showHidNote(const QString &note)
 #ifdef FEATHER_HAVE_AUDIO
     if (m_hidBusy && m_viaAudio) {
         const QString progress = MwAudio::audioProgressText();
+        if (!progress.isEmpty())
+            text += QStringLiteral("\n") + progress;
+    }
+#endif
+#ifdef FEATHER_HAVE_BLE
+    if (m_hidBusy && m_viaBle) {
+        const QString progress = MwBle::bleProgressText();
         if (!progress.isEmpty())
             text += QStringLiteral("\n") + progress;
     }
@@ -290,6 +335,20 @@ void PageOTS_ExportOutputs::sendOutputsToHid()
         }
     }
 #endif
+    m_viaBle = isBleMode();
+#ifdef FEATHER_HAVE_BLE
+    // По Bluetooth: нужна подключённая сессия (код с экрана устройства
+    // вводится один раз при подключении). Нет — окно подключения.
+    if (m_viaBle) {
+        installBleConfig();
+        if (!MwBle::BleConnectDialog::ensureConnected(this)) {
+            m_outputsBlob.clear();
+            showHidNote(QStringLiteral("Not connected by Bluetooth. Press «%1» to try again.")
+                            .arg(ui->btn_export->text()));
+            return;
+        }
+    }
+#endif
 
     if (m_op) {
         m_op->disconnect(this);
@@ -366,6 +425,9 @@ void PageOTS_ExportOutputs::sendOutputsToHid()
                 if (m_viaAudio)
                     f.hidDeviceName = (board.isEmpty() ? QStringLiteral("ColdPunk") : board)
                                       + QStringLiteral(" (sound)");
+                if (m_viaBle)
+                    f.hidDeviceName = (board.isEmpty() ? QStringLiteral("ColdPunk") : board)
+                                      + QStringLiteral(" (Bluetooth)");
             }
         }
         keyImages->clear();
@@ -380,6 +442,11 @@ void PageOTS_ExportOutputs::sendOutputsToHid()
 #ifdef FEATHER_HAVE_AUDIO
     if (m_viaAudio)
         m_op->start([] { return std::make_unique<MwAudio::AudioTransport>(); });
+    else
+#endif
+#ifdef FEATHER_HAVE_BLE
+    if (m_viaBle)
+        m_op->start([] { return std::make_unique<MwBle::BleTransport>(); });
     else
 #endif
         m_op->start();
@@ -449,7 +516,9 @@ void PageOTS_ExportOutputs::sendOutputsToHid()
 #endif // FEATHER_HAVE_HID
 
 void PageOTS_ExportOutputs::initializePage() {
-#if defined(FEATHER_HAVE_AUDIO)
+#if defined(FEATHER_HAVE_BLE)
+    const int maxMethod = kMethodBle;
+#elif defined(FEATHER_HAVE_AUDIO)
     const int maxMethod = kMethodAudio;
 #elif defined(FEATHER_HAVE_HID)
     const int maxMethod = kMethodHid;
@@ -458,6 +527,10 @@ void PageOTS_ExportOutputs::initializePage() {
 #endif
     int method = conf()->get(Config::offlineTxSigningMethod).toInt();
     method = qBound(int(kMethodQr), method, qMin(maxMethod, ui->combo_method->count() - 1));
+#if defined(FEATHER_HAVE_BLE) && !defined(FEATHER_HAVE_AUDIO)
+    if (method == kMethodAudio)   // заглушка «Sound (not in this build)»
+        method = kMethodBle;
+#endif
 
 #ifdef FEATHER_HAVE_HID
     m_hidDone = false;

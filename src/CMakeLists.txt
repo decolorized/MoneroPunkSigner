@@ -68,6 +68,29 @@ if (NOT FEATHER_HAVE_AUDIO)
     message(STATUS "Feather: sound link disabled")
 endif()
 
+# ---------------------------------------------------------------------------
+# Bluetooth-линк CPB1 (ColdPunk по Bluetooth LE) — третий транспорт
+# ---------------------------------------------------------------------------
+# src/cpb1 — C-ядро роли ПК (кадры, кредиты, сессия, код с экрана устройства).
+# src/ble  — радио (Qt Bluetooth, если есть; иначе процесс-помощник),
+#            общая сессия BleLink, BleTransport (ITransport).
+# Криптография — из feather_cpa1 (та же копия кода прошивки).
+set(FEATHER_HAVE_BLE OFF)
+if (WITH_BLE_LINK AND FEATHER_HAVE_HID)
+    if (NOT TARGET feather_cpa1)
+        add_subdirectory(cpa1)
+    endif()
+    add_subdirectory(cpb1)
+    add_subdirectory(ble)
+    if (TARGET feather_ble)
+        set(FEATHER_HAVE_BLE ON)
+        message(STATUS "Feather: Bluetooth link enabled (feather_ble target found)")
+    endif()
+endif()
+if (NOT FEATHER_HAVE_BLE)
+    message(STATUS "Feather: Bluetooth link disabled")
+endif()
+
 # Визард офлайн-подписи имеет смысл, только если есть хоть один способ
 # обмена с холодным кошельком: камера (QR) или HID-устройство.
 if (WITH_SCANNER OR FEATHER_HAVE_HID)
@@ -460,6 +483,14 @@ if (FEATHER_HAVE_AUDIO)
     target_link_libraries(feather PRIVATE feather_audio)
     target_compile_definitions(feather PRIVATE FEATHER_HAVE_AUDIO=1)
     message(STATUS "Feather: linked against feather_audio")
+endif()
+
+# Bluetooth-линк: FEATHER_HAVE_BLE=1 включает «Connect ColdPunk by Bluetooth…»
+# и способ обмена «по Bluetooth».
+if (FEATHER_HAVE_BLE)
+    target_link_libraries(feather PRIVATE feather_ble)
+    target_compile_definitions(feather PRIVATE FEATHER_HAVE_BLE=1)
+    message(STATUS "Feather: linked against feather_ble")
 endif()
 
 if(CHECK_UPDATES)

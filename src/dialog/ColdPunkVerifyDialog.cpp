@@ -23,16 +23,23 @@
 #include "MwWallet.h"
 #include "libwalletqt/Wallet.h"
 #include "utils/AudioConfig.h"
+#include "utils/BleConfig.h"
 
 #ifdef FEATHER_HAVE_AUDIO
 #include "AudioConnectDialog.h"
 #include "AudioLink.h"
 #include "AudioTransport.h"
 #endif
+#ifdef FEATHER_HAVE_BLE
+#include "BleConnectDialog.h"
+#include "BleLink.h"
+#include "BleTransport.h"
+#endif
 
 namespace {
 constexpr int kViaUsb = 0;
 constexpr int kViaSound = 1;
+constexpr int kViaBle = 2;
 
 QString networkName(NetworkType::Type t)
 {
@@ -77,11 +84,16 @@ ColdPunkVerifyDialog::ColdPunkVerifyDialog(Wallet *wallet, QWidget *parent)
     auto *row = new QHBoxLayout();
     row->addWidget(new QLabel("Connection:", this));
     m_via = new QComboBox(this);
-    m_via->addItem("USB cable");
+    m_via->addItem("USB cable", kViaUsb);
 #ifdef FEATHER_HAVE_AUDIO
-    m_via->addItem("Sound");
+    m_via->addItem("Sound", kViaSound);
     if (MwAudio::AudioLink::instance()->isReady())
-        m_via->setCurrentIndex(kViaSound);
+        m_via->setCurrentIndex(m_via->findData(kViaSound));
+#endif
+#ifdef FEATHER_HAVE_BLE
+    m_via->addItem("Bluetooth", kViaBle);
+    if (MwBle::BleLink::instance()->isReady())
+        m_via->setCurrentIndex(m_via->findData(kViaBle));
 #endif
     row->addWidget(m_via);
     row->addStretch();
@@ -145,7 +157,17 @@ void ColdPunkVerifyDialog::ask()
     if (m_op || !m_wallet)
         return;
 
-    const bool viaSound = m_via->currentIndex() == kViaSound;
+    const bool viaSound = m_via->currentData().toInt() == kViaSound;
+    const bool viaBle = m_via->currentData().toInt() == kViaBle;
+#ifdef FEATHER_HAVE_BLE
+    if (viaBle) {
+        installBleConfig();
+        if (!MwBle::BleConnectDialog::ensureConnected(this)) {
+            m_status->setText("Not connected by Bluetooth.");
+            return;
+        }
+    }
+#endif
 #ifdef FEATHER_HAVE_AUDIO
     if (viaSound) {
         installAudioConfig();
@@ -199,8 +221,14 @@ void ColdPunkVerifyDialog::ask()
         started = m_op->start([] { return std::make_unique<MwAudio::AudioTransport>(); });
     else
 #endif
+#ifdef FEATHER_HAVE_BLE
+    if (viaBle)
+        started = m_op->start([] { return std::make_unique<MwBle::BleTransport>(); });
+    else
+#endif
         started = m_op->start();
     Q_UNUSED(viaSound);
+    Q_UNUSED(viaBle);
     if (!started) {
         const QString e = m_op->lastError();
         m_op->deleteLater();
