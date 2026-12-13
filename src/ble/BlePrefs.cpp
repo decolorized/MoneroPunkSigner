@@ -9,6 +9,9 @@
 
 #include "BleLink.h"
 #include "HelperBleRadio.h"
+#ifdef FEATHER_HAVE_WINRTBLE
+#include "WinRtBleRadio.h"
+#endif
 #ifdef FEATHER_HAVE_QTBLUETOOTH
 #include "QtBleRadio.h"
 #endif
@@ -48,9 +51,9 @@ void setBlePrefsStore(const std::function<BlePrefs()> &load, const std::function
     s_save = save;
 }
 
-bool haveQtBluetooth()
+bool haveSystemBluetooth()
 {
-#ifdef FEATHER_HAVE_QTBLUETOOTH
+#if defined(FEATHER_HAVE_WINRTBLE) || defined(FEATHER_HAVE_QTBLUETOOTH)
     return true;
 #else
     return false;
@@ -70,8 +73,12 @@ std::unique_ptr<BleRadio> makeRadio(const BlePrefs &prefs, QString *error)
         }
         return std::make_unique<HelperBleRadio>(program, args);
     };
-#ifdef FEATHER_HAVE_QTBLUETOOTH
-    if (prefs.backend == Backend::Qt)
+#if defined(FEATHER_HAVE_WINRTBLE)
+    if (prefs.backend != Backend::Helper)
+        return std::make_unique<WinRtBleRadio>(prefs.fastWrites);
+    return helper();
+#elif defined(FEATHER_HAVE_QTBLUETOOTH)
+    if (prefs.backend == Backend::System)
         return std::make_unique<QtBleRadio>(prefs.fastWrites);
     if (prefs.backend == Backend::Auto) {
         if (QtBleRadio::available() || prefs.helperCommand.trimmed().isEmpty())
@@ -79,9 +86,9 @@ std::unique_ptr<BleRadio> makeRadio(const BlePrefs &prefs, QString *error)
     }
     return helper();
 #else
-    if (prefs.backend == Backend::Qt) {
+    if (prefs.backend == Backend::System) {
         if (error)
-            *error = trc("This build has no Qt Bluetooth. Choose the helper in Settings → ColdPunk.");
+            *error = trc("This build has no system Bluetooth support. Choose the helper in Settings → ColdPunk.");
         return nullptr;
     }
     return helper();

@@ -7,8 +7,9 @@
 // (C-ядро src/cpb1, BleLink): радио видит только кадры.
 //
 // Реализации:
-//   QtBleRadio      — Qt Bluetooth (QLowEnergyController); на Windows только
-//                     в сборке Qt с WinRT (MSVC), в Guix-сборке Qt Bluetooth нет;
+//   WinRtBleRadio   — Windows 10+: Windows Runtime напрямую (winrt/), любая
+//                     сборка (MinGW, MSVC);
+//   QtBleRadio      — Linux/macOS: Qt Bluetooth (QLowEnergyController);
 //   HelperBleRadio  — дочерний процесс-помощник, строки JSON через
 //                     stdin/stdout (ble_client.md §5.6); например
 //                     «python cpb1_courier.py helper» на bleak.

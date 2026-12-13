@@ -3,7 +3,10 @@
 # feather_ble — линк CPB1 по Bluetooth LE с ColdPunk (третий транспорт рядом с
 # USB HID и звуком). ColdPunk tools/docs/ble_link.md v1.3, ble_client.md v1.1.
 #
-#   BleRadio / QtBleRadio  — радио на Qt Bluetooth (если Qt6::Bluetooth найден)
+#   BleRadio               — интерфейс радио
+#   WinRtBleRadio + winrt/ — Windows: родной Bluetooth LE через WinRT ABI
+#                            (MinGW и MSVC, без Qt Bluetooth и без Python)
+#   QtBleRadio             — Linux/macOS: Qt Bluetooth (если Qt6::Bluetooth найден)
 #   HelperBleRadio         — радио через процесс-помощник (stdin/stdout JSON, §5.6)
 #   BleLink                — общая сессия приложения поверх C-ядра feather_cpb1
 #   BleTransport           — MwLink::ITransport поверх BleLink
@@ -11,8 +14,7 @@
 #   BlePrefs, BleSettingsWidget — настройки
 #
 # Нужны цели feather_hid (MwLink, Wallet, ITransport) и feather_cpb1.
-# Qt Bluetooth необязателен: без него (сборка Guix — в depends нет
-# qtconnectivity) работает только помощник.
+# На Linux/macOS Qt Bluetooth необязателен: без него работает только помощник.
 
 if (NOT TARGET feather_hid OR NOT TARGET feather_cpb1)
     message(WARNING "feather_ble: needs feather_hid and feather_cpb1, Bluetooth link disabled")
@@ -49,8 +51,15 @@ target_link_libraries(feather_ble
 )
 target_compile_features(feather_ble PUBLIC cxx_std_17)
 
-option(WITH_QT_BLUETOOTH "Use Qt Bluetooth for the ColdPunk Bluetooth link when available" ON)
-if (WITH_QT_BLUETOOTH AND Qt6Bluetooth_FOUND)
+option(WITH_QT_BLUETOOTH "Use Qt Bluetooth for the ColdPunk Bluetooth link when available (Linux, macOS)" ON)
+if (WIN32)
+    target_sources(feather_ble PRIVATE
+        WinRtBleRadio.h WinRtBleRadio.cpp
+        winrt/WinRtAbi.h winrt/WinRtBle.h winrt/WinRtBle.cpp)
+    target_compile_definitions(feather_ble PUBLIC FEATHER_HAVE_WINRTBLE=1)
+    # combase.dll грузится при первом вызове (LoadLibrary): import-библиотеки не нужны
+    message(STATUS "feather_ble: Windows Bluetooth (WinRT) + helper")
+elseif (WITH_QT_BLUETOOTH AND Qt6Bluetooth_FOUND)
     target_sources(feather_ble PRIVATE QtBleRadio.h QtBleRadio.cpp)
     target_link_libraries(feather_ble PUBLIC Qt6::Bluetooth)
     target_compile_definitions(feather_ble PUBLIC FEATHER_HAVE_QTBLUETOOTH=1)
@@ -71,4 +80,25 @@ if (CPB1_BUILD_TESTS)
     target_include_directories(cpb1_fake_helper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cpa1/transfer ${CMAKE_CURRENT_SOURCE_DIR}/../cpb1/tests)
     target_link_libraries(cpb1_fake_helper PRIVATE feather_cpa1)
     add_test(NAME ble_link COMMAND test_ble_link $<TARGET_FILE:cpb1_fake_helper>)
+
+    if (WIN32)
+        # Проверка родного Bluetooth на настоящем Windows без Signer:
+        # winrt_ble_smoke.exe [адрес] — поиск, соединение, MTU, INFO.
+        add_executable(winrt_ble_smoke winrt/winrt_ble_smoke.cpp winrt/WinRtBle.cpp)
+        target_compile_features(winrt_ble_smoke PRIVATE cxx_std_17)
+    else()
+        # WinRtBleRadio + BleLink против устройства прошивки за подделкой ядра
+        # winrt_ble (tests/fake_winrt.cpp) — логика радио без Windows.
+        find_package(Threads REQUIRED)
+        add_executable(test_winrt_radio tests/test_winrt_radio.cpp tests/fake_winrt.cpp tests/fake_winrt.h
+                       WinRtBleRadio.h WinRtBleRadio.cpp winrt/WinRtBle.cpp
+                       ../cpb1/tests/device/cpb1_link.c ../cpb1/tests/device/link_stub.c)
+        set_target_properties(test_winrt_radio PROPERTIES AUTOMOC ON)
+        set_source_files_properties(../cpb1/tests/device/cpb1_link.c ../cpb1/tests/device/link_stub.c
+                                    PROPERTIES COMPILE_DEFINITIONS MW_HOST_BUILD=1)
+        target_include_directories(test_winrt_radio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cpa1/transfer
+                                   ${CMAKE_CURRENT_SOURCE_DIR}/../cpb1/tests)
+        target_link_libraries(test_winrt_radio PRIVATE feather_ble Threads::Threads)
+        add_test(NAME winrt_radio COMMAND test_winrt_radio)
+    endif()
 endif()

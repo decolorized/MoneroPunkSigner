@@ -4,6 +4,7 @@
 #include "QtBleRadio.h"
 
 #include <QBluetoothDeviceDiscoveryAgent>
+#include <QCoreApplication>
 #include <QBluetoothLocalDevice>
 #include <QBluetoothUuid>
 #include <QLowEnergyDescriptor>
@@ -11,6 +12,15 @@
 #include <QTimer>
 
 #include "cpb1_pc.h"
+
+// macOS (и любая ОС с Qt ≥ 6.5): Bluetooth только после разрешения
+// пользователя (Info.plist: NSBluetoothAlwaysUsageDescription).
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+#  if QT_CONFIG(permissions)
+#    include <QPermissions>
+#    define MWBLE_QT_PERMISSIONS 1
+#  endif
+#endif
 
 namespace MwBle {
 
@@ -65,6 +75,38 @@ QString QtBleRadio::handleOf(const QBluetoothDeviceInfo &info)
 bool QtBleRadio::startScan(QString *error)
 {
     stopScan();
+#ifdef MWBLE_QT_PERMISSIONS
+    QBluetoothPermission perm;
+    perm.setCommunicationModes(QBluetoothPermission::Access);
+    switch (qApp->checkPermission(perm)) {
+    case Qt::PermissionStatus::Granted:
+        break;
+    case Qt::PermissionStatus::Denied:
+        if (error)
+            *error = tr("Allow Bluetooth for this program in the system privacy settings "
+                        "(macOS: System Settings → Privacy & Security → Bluetooth)");
+        return false;
+    case Qt::PermissionStatus::Undetermined: {
+        // Система спросит пользователя; поиск начнётся после ответа.
+        const unsigned g = ++m_permGen;
+        qApp->requestPermission(perm, this, [this, g](const QPermission &p) {
+            if (g != m_permGen)
+                return;
+            QString e;
+            if (p.status() != Qt::PermissionStatus::Granted)
+                emit scanError(tr("Bluetooth access was not allowed: allow it in the system privacy settings"));
+            else if (!startScanNow(&e))
+                emit scanError(e);
+        });
+        return true;
+    }
+    }
+#endif
+    return startScanNow(error);
+}
+
+bool QtBleRadio::startScanNow(QString *error)
+{
     QBluetoothLocalDevice local;
     if (!local.isValid()) {
         if (error) *error = tr("Bluetooth adapter not found");
@@ -89,6 +131,7 @@ bool QtBleRadio::startScan(QString *error)
 
 void QtBleRadio::stopScan()
 {
+    ++m_permGen;   // отменить поиск, ждущий разрешения
     if (!m_agent)
         return;
     m_agent->stop();

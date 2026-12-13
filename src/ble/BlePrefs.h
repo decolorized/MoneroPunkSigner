@@ -17,14 +17,17 @@ namespace MwBle {
 
 class BleRadio;
 
-enum class Backend { Auto = 0, Qt = 1, Helper = 2 };
+// System — Bluetooth ОС в самой программе: на Windows WinRtBleRadio (WinRT),
+// на Linux/macOS QtBleRadio (Qt Bluetooth: BlueZ / Core Bluetooth). Значение 1
+// раньше называлось Qt — в настройках хранится число, оно не менялось.
+enum class Backend { Auto = 0, System = 1, Helper = 2, Qt = System };
 
 struct BlePrefs {
     Backend backend = Backend::Auto;
     // Команда помощника (ble_client.md §5.6), например
     //   python3 "C:\tools\ble-courier\cpb1_courier.py" helper --coldpunk "C:\…\ColdPunk"
     QString helperCommand;
-    bool    fastWrites = false;    // Write Without Response (только Qt Bluetooth)
+    bool    fastWrites = false;    // Write Without Response (только System)
 };
 
 BlePrefs blePrefs();
@@ -32,10 +35,13 @@ void     setBlePrefs(const BlePrefs &prefs);
 void     setBlePrefsStore(const std::function<BlePrefs()> &load,
                           const std::function<void(const BlePrefs &)> &save);
 
-// Есть ли в этой сборке Qt Bluetooth (FEATHER_HAVE_QTBLUETOOTH).
-bool haveQtBluetooth();
-// Радио по настройкам. Auto: Qt Bluetooth, если он есть и видит адаптер,
-// иначе помощник, если задана команда. nullptr + error — ничего не подходит.
+// Есть ли в этой сборке системный Bluetooth (FEATHER_HAVE_WINRTBLE на Windows,
+// FEATHER_HAVE_QTBLUETOOTH на Linux/macOS). Без него — только помощник.
+bool haveSystemBluetooth();
+inline bool haveQtBluetooth() { return haveSystemBluetooth(); }
+// Радио по настройкам. Auto: на Windows всегда WinRT; на Linux/macOS Qt
+// Bluetooth, если он видит адаптер или помощник не задан, иначе помощник.
+// nullptr + error — ничего не подходит.
 std::unique_ptr<BleRadio> makeRadio(const BlePrefs &prefs, QString *error);
 
 // Строка прогресса текущей передачи по Bluetooth: «Sending by Bluetooth: 12 KB of 30 KB».

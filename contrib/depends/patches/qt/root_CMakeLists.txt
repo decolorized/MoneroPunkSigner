@@ -34,6 +34,12 @@ set(QT_SUPERBUILD TRUE)
 
 set(QT_BUILD_SUBMODULES "qtbase;qtsvg;qtwebsockets;qtshadertools;qtmultimedia;qtwayland" CACHE STRING "Submodules to build")
 
+# Qt Bluetooth (ColdPunk Bluetooth link) on Linux and macOS only: Windows has
+# its own WinRT backend in src/ble/winrt.
+if(NOT WIN32 AND NOT "qtconnectivity" IN_LIST QT_BUILD_SUBMODULES)
+    list(APPEND QT_BUILD_SUBMODULES qtconnectivity)
+endif()
+
 foreach(module IN LISTS QT_BUILD_SUBMODULES)
     message(NOTICE "Configuring '${module}'")
     add_subdirectory("${module}")

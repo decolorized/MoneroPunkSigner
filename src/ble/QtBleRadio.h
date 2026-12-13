@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: The Feather Wallet Project
 //
 // BleRadio на Qt Bluetooth (QBluetoothDeviceDiscoveryAgent + QLowEnergyController).
-// Собирается, только если найден Qt6::Bluetooth (FEATHER_HAVE_QTBLUETOOTH).
-// Windows: Qt Bluetooth LE работает только в сборке Qt с WinRT (MSVC);
-// в Guix/mingw — HelperBleRadio (ble_client.md §5.6).
+// Собирается на Linux/macOS, если найден Qt6::Bluetooth (FEATHER_HAVE_QTBLUETOOTH;
+// в depends qtconnectivity собирается для Linux и macOS). Linux: BlueZ через
+// D-Bus; macOS: Core Bluetooth, нужно разрешение (запрашивается при поиске).
+// Windows: WinRtBleRadio.
 
 #ifndef FEATHER_MWQTBLERADIO_H
 #define FEATHER_MWQTBLERADIO_H
@@ -45,6 +46,7 @@ public:
     int  mtu() const override;
 
 private:
+    bool startScanNow(QString *error);
     void onDevice(const QBluetoothDeviceInfo &info);
     void onServiceState(QLowEnergyService::ServiceState s);
     void fail(const QString &why);
@@ -62,6 +64,7 @@ private:
     bool m_closing = false;
     int  m_inFlight = 0;
     QTimer *m_pace = nullptr;                   // для Write Without Response
+    unsigned m_permGen = 0;                     // запрос разрешения Bluetooth (Qt ≥ 6.5)
 };
 
 } // namespace MwBle

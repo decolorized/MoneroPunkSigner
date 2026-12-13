@@ -26,7 +26,7 @@ BleSettingsWidget::BleSettingsWidget(QWidget *parent)
     auto *form = new QFormLayout();
     m_backend = new QComboBox(this);
     m_backend->addItem(tr("Automatic"), int(Backend::Auto));
-    m_backend->addItem(tr("Qt Bluetooth"), int(Backend::Qt));
+    m_backend->addItem(tr("System Bluetooth"), int(Backend::System));
     m_backend->addItem(tr("Helper program"), int(Backend::Helper));
     m_helper = new QLineEdit(this);
     m_helper->setPlaceholderText(QStringLiteral("python3 cpb1_courier.py helper --coldpunk <ColdPunk folder>"));
@@ -92,14 +92,14 @@ void BleSettingsWidget::save()
 void BleSettingsWidget::refreshState()
 {
     const Backend b = Backend(m_backend->currentData().toInt());
-    m_helper->setEnabled(b != Backend::Qt);
-    m_fast->setEnabled(haveQtBluetooth() && b != Backend::Helper);
-    if (!haveQtBluetooth())
-        m_note->setText(tr("This build has no Qt Bluetooth (Guix builds): use the helper program, for "
-                           "example the ColdPunk courier: python3 cpb1_courier.py helper."));
+    m_helper->setEnabled(b != Backend::System);
+    m_fast->setEnabled(haveSystemBluetooth() && b != Backend::Helper);
+    if (!haveSystemBluetooth())
+        m_note->setText(tr("This build has no system Bluetooth support: use the helper program "
+                           "(python3 cpb1_helper.py)."));
     else
-        m_note->setText(tr("Automatic: Qt Bluetooth when the computer has an adapter, otherwise the helper. "
-                           "On Windows Qt Bluetooth works only in MSVC builds."));
+        m_note->setText(tr("Automatic: the computer's own Bluetooth (Windows 10+, BlueZ on Linux, "
+                           "Core Bluetooth on macOS). The helper program is only a fallback."));
     BleLink *link = BleLink::instance();
     switch (link->state()) {
     case BleLink::Ready:

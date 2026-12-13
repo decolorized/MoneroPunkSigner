@@ -45,6 +45,9 @@
   <key>NSCameraUsageDescription</key>
   <string>Camera is used to scan QR codes on demand.</string>
 
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Bluetooth is used to talk to a ColdPunk hardware wallet on demand.</string>
+
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
 

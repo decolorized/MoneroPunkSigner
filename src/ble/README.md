@@ -6,15 +6,23 @@
 - `BleTransport` — `MwLink::ITransport`: HidOperation, мастер офлайн-подписи,
   сверка кошелька, восстановление ключей работают по Bluetooth как по USB.
 - Радио:
-  - `QtBleRadio` — Qt Bluetooth (если найден `Qt6::Bluetooth`). На Windows
-    Qt Bluetooth LE работает только в сборке Qt с WinRT (MSVC). В depends
-    Guix нет qtconnectivity, поэтому Guix-сборки его не включают.
+  - `WinRtBleRadio` + `winrt/` — Windows 10+: родной Bluetooth LE через
+    Windows Runtime ABI (то же API, что у bleak), без C++/WinRT, Qt Bluetooth
+    и Python. Интерфейсы объявлены в `winrt/WinRtAbi.h` (в mingw-w64 их нет
+    или они неполные), `combase.dll` грузится при первом вызове — собирается
+    MinGW (Guix, MSYS2) и MSVC. Сверка ABI: `python3 winrt/check_abi.py
+    <mingw-w64-headers/include> [windows-rs …/Devices/Bluetooth/mod.rs]`.
+    Проверка на живом ColdPunk без Signer: `winrt_ble_smoke.exe [адрес]`.
+  - `QtBleRadio` — Linux/macOS: Qt Bluetooth (если найден `Qt6::Bluetooth`).
   - `HelperBleRadio` — процесс-помощник, строки JSON через stdin/stdout
     (ble_client.md §5.6 + расширения hello/wrote/mtu/error, см. заголовок).
     Помощник: `cpb1_helper.py` (bleak, Windows/Linux/macOS).
 - Настройки: Settings → ColdPunk → «ColdPunk Bluetooth link»: Automatic /
-  Qt Bluetooth / Helper program, команда помощника, быстрая запись.
+  System Bluetooth / Helper program, команда помощника, быстрая запись.
+  Automatic на Windows — всегда WinRT; помощник нужен только как запасной путь.
 
 Тест: `-DCPB1_BUILD_TESTS=ON`, `ctest -R ble_link` (BleLink + HelperBleRadio +
 BleTransport против устройства из прошивки за фиктивным помощником
-`tests/fake_helper.c`).
+`tests/fake_helper.c`); `ctest -R winrt_radio` (Linux/macOS: WinRtBleRadio +
+BleLink против устройства прошивки за подделкой ядра `tests/fake_winrt.cpp`,
+события из чужого потока, как из пула Windows).

@@ -42,6 +42,25 @@ $(package)_extra_sources += $($(package)_qtmultimedia_file_name)
 $(package)_extra_sources += $($(package)_qtshadertools_file_name)
 $(package)_extra_sources += $($(package)_qtwayland_file_name)
 
+# Qt Bluetooth for the ColdPunk Bluetooth link: Linux (BlueZ over D-Bus) and
+# macOS (Core Bluetooth). Windows has its own WinRT code (src/ble/winrt) and
+# neither fetches nor builds this module.
+# BlueZ backend without libbluetooth: Qt's own code does not use it (only the
+# configure tests and the classic-SDP tool sdpscanner do), see preprocess.
+$(package)_qtconnectivity_file_name=qtconnectivity-$($(package)_suffix)
+$(package)_qtconnectivity_sha256_hash=@QTCONNECTIVITY_SHA256@
+ifneq ($(host_os),mingw32)
+$(package)_extra_sources += $($(package)_qtconnectivity_file_name)
+$(package)_qtconnectivity_fetch = && $(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtconnectivity_file_name),$($(package)_qtconnectivity_file_name),$($(package)_qtconnectivity_sha256_hash))
+$(package)_qtconnectivity_hash = echo "$($(package)_qtconnectivity_sha256_hash)  $($(package)_source_dir)/$($(package)_qtconnectivity_file_name)" >> $($(package)_extract_dir)/.$($(package)_file_name).hash &&
+$(package)_qtconnectivity_extract = && mkdir qtconnectivity && $(build_TAR) --no-same-owner --strip-components=1 -xf $($(package)_source_dir)/$($(package)_qtconnectivity_file_name) -C qtconnectivity
+$(package)_qtconnectivity_preprocess = && cd ../qtconnectivity && \
+  sed -i -e 's/CONDITION BLUEZ_FOUND AND TEST_bluez AND QT_FEATURE_dbus/CONDITION QT_FEATURE_dbus/' \
+         -e 's/CONDITION QT_FEATURE_bluez AND TEST_bluez_le/CONDITION QT_FEATURE_bluez/' \
+      src/bluetooth/configure.cmake && \
+  sed -i -e 's|add_subdirectory(tools/sdpscanner)||' src/CMakeLists.txt
+endif
+
 define $(package)_set_vars
 $(package)_config_opts += -DQT_HOST_PATH=$(build_prefix)/qt-host
 $(package)_config_opts += -DBUILD_SHARED_LIBS=OFF
@@ -109,6 +128,7 @@ $(package)_config_opts += -DQT_FEATURE_undogroup=OFF
 $(package)_config_opts += -DQT_FEATURE_undostack=OFF
 $(package)_config_opts += -DQT_FEATURE_undoview=OFF
 $(package)_config_opts += -DQT_FEATURE_vnc=OFF
+$(package)_config_opts += -DQT_FEATURE_nfc=OFF
 
 $(package)_config_opts_linux += -DQT_QMAKE_TARGET_MKSPEC=linux-g++
 $(package)_config_opts_linux += -DQT_FEATURE_xcb=ON
@@ -172,7 +192,8 @@ $(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtsvg_file
 $(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtwebsockets_file_name),$($(package)_qtwebsockets_file_name),$($(package)_qtwebsockets_sha256_hash)) && \
 $(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtmultimedia_file_name),$($(package)_qtmultimedia_file_name),$($(package)_qtmultimedia_sha256_hash)) && \
 $(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtshadertools_file_name),$($(package)_qtshadertools_file_name),$($(package)_qtshadertools_sha256_hash)) && \
-$(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtwayland_file_name),$($(package)_qtwayland_file_name),$($(package)_qtwayland_sha256_hash))
+$(call fetch_file,$(package),$($(package)_download_path),$($(package)_qtwayland_file_name),$($(package)_qtwayland_file_name),$($(package)_qtwayland_sha256_hash)) \
+$($(package)_qtconnectivity_fetch)
 endef
 
 define $(package)_extract_cmds
@@ -184,6 +205,7 @@ define $(package)_extract_cmds
   echo "$($(package)_qtmultimedia_sha256_hash)  $($(package)_source_dir)/$($(package)_qtmultimedia_file_name)" >> $($(package)_extract_dir)/.$($(package)_file_name).hash && \
   echo "$($(package)_qtshadertools_sha256_hash)  $($(package)_source_dir)/$($(package)_qtshadertools_file_name)" >> $($(package)_extract_dir)/.$($(package)_file_name).hash && \
   echo "$($(package)_qtwayland_sha256_hash)  $($(package)_source_dir)/$($(package)_qtwayland_file_name)" >> $($(package)_extract_dir)/.$($(package)_file_name).hash && \
+  $($(package)_qtconnectivity_hash) \
   $(build_SHA256SUM) -c $($(package)_extract_dir)/.$($(package)_file_name).hash && \
   mkdir qtbase && \
   $(build_TAR) --no-same-owner --strip-components=1 -xf $($(package)_source) -C qtbase && \
@@ -198,7 +220,8 @@ define $(package)_extract_cmds
   mkdir qtshadertools && \
   $(build_TAR) --no-same-owner --strip-components=1 -xf $($(package)_source_dir)/$($(package)_qtshadertools_file_name) -C qtshadertools && \
   mkdir qtwayland && \
-  $(build_TAR) --no-same-owner --strip-components=1 -xf $($(package)_source_dir)/$($(package)_qtwayland_file_name) -C qtwayland
+  $(build_TAR) --no-same-owner --strip-components=1 -xf $($(package)_source_dir)/$($(package)_qtwayland_file_name) -C qtwayland \
+  $($(package)_qtconnectivity_extract)
 endef
 
 define $(package)_preprocess_cmds
@@ -219,7 +242,8 @@ define $(package)_preprocess_cmds
   patch -p1 -i $($(package)_patch_dir)/fix_static_qt_darwin_camera_permissions.patch && \
   patch -p1 -i $($(package)_patch_dir)/fix-qcacoacursor.patch && \
   cd ../qtmultimedia && \
-  patch -p1 -i $($(package)_patch_dir)/v4l2.patch
+  patch -p1 -i $($(package)_patch_dir)/v4l2.patch \
+  $($(package)_qtconnectivity_preprocess)
 endef
 
 
