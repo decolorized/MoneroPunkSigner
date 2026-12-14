@@ -21,13 +21,13 @@ void installBleConfig()
             const int b = conf()->get(Config::bleBackend).toInt();
             p.backend = (b >= 0 && b <= 2) ? MwBle::Backend(b) : MwBle::Backend::Auto;
             p.helperCommand = conf()->get(Config::bleHelperCommand).toString();
-            p.fastWrites = conf()->get(Config::bleFastWrites).toBool();
+            p.fastWrites = !conf()->get(Config::bleSafeWrites).toBool();   // default: fast (ble_link.md §6.6)
             return p;
         },
         [](const MwBle::BlePrefs &p) {
             conf()->set(Config::bleBackend, int(p.backend));
             conf()->set(Config::bleHelperCommand, p.helperCommand);
-            conf()->set(Config::bleFastWrites, p.fastWrites);
+            conf()->set(Config::bleSafeWrites, !p.fastWrites);
         });
 }
 

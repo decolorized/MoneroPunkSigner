@@ -29,9 +29,9 @@ class QtBleRadio : public BleRadio
     Q_OBJECT
 
 public:
-    // writeWithoutResponse: быстрее (кадры подряд), но без подтверждения от
-    // стека; по умолчанию Write With Response — надёжнее на любых драйверах.
-    explicit QtBleRadio(bool writeWithoutResponse = false, QObject *parent = nullptr);
+    // writeWithoutResponse (по умолчанию, ble_link.md §6.6): кадры подряд, в
+    // разы быстрее; false — Write With Response, по одной записи за обмен.
+    explicit QtBleRadio(bool writeWithoutResponse = true, QObject *parent = nullptr);
     ~QtBleRadio() override;
 
     static bool available();                    // есть ли адаптер
@@ -63,6 +63,7 @@ private:
     bool m_open = false;
     bool m_closing = false;
     int  m_inFlight = 0;
+    int  m_bluezMtu = 0;                        // Linux: MTU из BlueZ (Qt его не знает)
     QTimer *m_pace = nullptr;                   // для Write Without Response
     unsigned m_permGen = 0;                     // запрос разрешения Bluetooth (Qt ≥ 6.5)
 };

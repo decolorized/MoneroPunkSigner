@@ -153,7 +153,8 @@ public:
         // ColdPunk Bluetooth link (see src/ble, utils/BleConfig)
         bleBackend,          // 0 auto, 1 Qt Bluetooth, 2 helper
         bleHelperCommand,    // helper process command line (ble_client.md §5.6)
-        bleFastWrites,       // Write Without Response (Qt Bluetooth)
+        bleFastWrites,       // old (until 2026-12-14), not read any more
+        bleSafeWrites,       // Bluetooth: Write With Response (slow); off = Write Without Response
     };
 
     enum PrivacyLevel {

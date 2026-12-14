@@ -13,6 +13,14 @@
 
 #include "cpb1_pc.h"
 
+#if defined(Q_OS_LINUX) && defined(FEATHER_HAVE_QTDBUS)
+#  include <QDBusArgument>
+#  include <QDBusConnection>
+#  include <QDBusMessage>
+#  include <QDBusObjectPath>
+#  define MWBLE_BLUEZ_MTU 1
+#endif
+
 // macOS (и любая ОС с Qt ≥ 6.5): Bluetooth только после разрешения
 // пользователя (Info.plist: NSBluetoothAlwaysUsageDescription).
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
@@ -25,6 +33,48 @@
 namespace MwBle {
 
 namespace {
+
+#ifdef MWBLE_BLUEZ_MTU
+// Qt's BlueZ D-Bus backend does not know the ATT MTU (QLowEnergyController::mtu()
+// is -1 there), so without this every frame would be cut to 20 bytes. BlueZ
+// >= 5.62 publishes the negotiated MTU as the "MTU" property of
+// org.bluez.GattCharacteristic1. 0: unknown (older BlueZ, no D-Bus).
+int bluezMtu(const QString &address, const QString &charUuid)
+{
+    QDBusMessage call = QDBusMessage::createMethodCall(QStringLiteral("org.bluez"), QStringLiteral("/"),
+                                                       QStringLiteral("org.freedesktop.DBus.ObjectManager"),
+                                                       QStringLiteral("GetManagedObjects"));
+    const QDBusMessage reply = QDBusConnection::systemBus().call(call, QDBus::Block, 3000);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
+        return 0;
+    const QString dev = QStringLiteral("/dev_") + QString(address).replace(QLatin1Char(':'), QLatin1Char('_')).toUpper()
+                        + QLatin1Char('/');
+    int mtu = 0;
+    const QDBusArgument arg = reply.arguments().constFirst().value<QDBusArgument>();
+    arg.beginMap();
+    while (!arg.atEnd()) {
+        QDBusObjectPath path;
+        arg.beginMapEntry();
+        arg >> path;
+        arg.beginMap();
+        while (!arg.atEnd()) {
+            QString iface;
+            QVariantMap props;
+            arg.beginMapEntry();
+            arg >> iface >> props;
+            arg.endMapEntry();
+            if (iface == QLatin1String("org.bluez.GattCharacteristic1") && path.path().contains(dev)
+                && props.value(QStringLiteral("UUID")).toString().compare(charUuid, Qt::CaseInsensitive) == 0)
+                mtu = props.value(QStringLiteral("MTU")).toInt();
+        }
+        arg.endMap();
+        arg.endMapEntry();
+    }
+    arg.endMap();
+    return mtu;
+}
+#endif
+
 const QBluetoothUuid kSvc(QStringLiteral(CPB1_PC_UUID_SVC));
 const QBluetoothUuid kRx(QStringLiteral(CPB1_PC_UUID_RX));
 const QBluetoothUuid kTx(QStringLiteral(CPB1_PC_UUID_TX));
@@ -167,6 +217,12 @@ void QtBleRadio::open(const QString &handle)
     m_infoValue.clear();
     m_ctl = QLowEnergyController::createCentral(it.value(), this);
     QLowEnergyController *ctl = m_ctl;
+#if defined(Q_OS_LINUX)
+    // ColdPunk advertises from a random static address (ble_link.md §4.5).
+    // The BlueZ kernel (non-D-Bus) backend of Qt connects to a public address
+    // unless told otherwise; the D-Bus backend ignores this.
+    ctl->setRemoteAddressType(QLowEnergyController::RandomAddress);
+#endif
     connect(ctl, &QLowEnergyController::connected, ctl, [ctl] { ctl->discoverServices(); });
     connect(ctl, &QLowEnergyController::disconnected, this, [this] { finishClose(tr("the Bluetooth connection was lost")); });
     connect(ctl, &QLowEnergyController::errorOccurred, this, [this, ctl](QLowEnergyController::Error) {
@@ -241,6 +297,17 @@ void QtBleRadio::onServiceState(QLowEnergyService::ServiceState s)
     }
     if (m_wwr && !(m_rx.properties() & QLowEnergyCharacteristic::WriteNoResponse))
         m_wwr = false;
+    m_bluezMtu = 0;
+#ifdef MWBLE_BLUEZ_MTU
+    if (m_ctl && m_ctl->mtu() <= 0) {
+        m_bluezMtu = bluezMtu(m_ctl->remoteAddress().toString(), QStringLiteral(CPB1_PC_UUID_RX));
+        if (m_bluezMtu > 0)
+            m_bluezMtu = qBound(23, m_bluezMtu, int(CPB1_PC_MTU_MAX));
+    }
+#endif
+    qInfo("ColdPunk Bluetooth: ATT MTU %d%s, %s", mtu(),
+          m_ctl && m_ctl->mtu() > 0 ? "" : (m_bluezMtu > 0 ? " (from BlueZ)" : " (unknown: BlueZ < 5.62?)"),
+          m_wwr ? "write without response" : "write with response");
     m_svc->readCharacteristic(m_info);
 }
 
@@ -262,7 +329,11 @@ void QtBleRadio::write(const QByteArray &frame)
 
 int QtBleRadio::mtu() const
 {
-    return m_ctl ? qMax(23, m_ctl->mtu()) : 23;
+    if (!m_ctl)
+        return 23;
+    if (m_ctl->mtu() > 0)
+        return qMax(23, m_ctl->mtu());
+    return m_bluezMtu > 0 ? m_bluezMtu : 23;
 }
 
 void QtBleRadio::fail(const QString &why)

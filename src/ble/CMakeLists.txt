@@ -63,9 +63,31 @@ elseif (WITH_QT_BLUETOOTH AND Qt6Bluetooth_FOUND)
     target_sources(feather_ble PRIVATE QtBleRadio.h QtBleRadio.cpp)
     target_link_libraries(feather_ble PUBLIC Qt6::Bluetooth)
     target_compile_definitions(feather_ble PUBLIC FEATHER_HAVE_QTBLUETOOTH=1)
+    if (UNIX AND NOT APPLE)
+        # MTU из BlueZ по D-Bus: Qt Bluetooth его на Linux не сообщает (QtBleRadio.cpp)
+        find_package(Qt6 COMPONENTS DBus QUIET)
+        if (Qt6DBus_FOUND)
+            target_link_libraries(feather_ble PRIVATE Qt6::DBus)
+            target_compile_definitions(feather_ble PRIVATE FEATHER_HAVE_QTDBUS=1)
+        else()
+            message(WARNING "feather_ble: Qt6 DBus not found: on Linux the Bluetooth link will use "
+                "20-byte frames (slow)")
+        endif()
+    endif()
     message(STATUS "feather_ble: Qt Bluetooth + helper")
+elseif (NOT WITH_QT_BLUETOOTH)
+    message(STATUS "feather_ble: helper only (WITH_QT_BLUETOOTH=OFF)")
 else()
-    message(STATUS "feather_ble: helper only (no Qt6 Bluetooth)")
+    # Без Qt Bluetooth в Signer нет «System Bluetooth», только помощник на Python.
+    message(WARNING "feather_ble: Qt6 Bluetooth not found: the build will have NO system "
+        "Bluetooth (only the Python helper). Install the Qt 6 Bluetooth development package "
+        "and run cmake again in a clean build directory:\n"
+        "  Debian/Ubuntu/Mint: sudo apt install qt6-connectivity-dev\n"
+        "  Fedora:             sudo dnf install qt6-qtconnectivity-devel\n"
+        "  Arch/Manjaro:       sudo pacman -S qt6-connectivity\n"
+        "  openSUSE:           sudo zypper install qt6-bluetooth-devel\n"
+        "The Qt Bluetooth package must have the same version as Qt Base. Linux also needs "
+        "BlueZ (bluetoothd) running.")
 endif()
 
 if (CPB1_BUILD_TESTS)

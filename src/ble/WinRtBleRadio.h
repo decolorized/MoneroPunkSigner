@@ -23,8 +23,8 @@ class WinRtBleRadio : public BleRadio
     Q_OBJECT
 
 public:
-    // writeWithoutResponse: как у QtBleRadio — быстрее, по умолчанию выкл.
-    explicit WinRtBleRadio(bool writeWithoutResponse = false, QObject *parent = nullptr);
+    // writeWithoutResponse: как у QtBleRadio — быстрее, по умолчанию вкл.
+    explicit WinRtBleRadio(bool writeWithoutResponse = true, QObject *parent = nullptr);
     ~WinRtBleRadio() override;
 
     QString name() const override;

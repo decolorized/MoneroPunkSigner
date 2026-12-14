@@ -27,7 +27,7 @@ struct BlePrefs {
     // Команда помощника (ble_client.md §5.6), например
     //   python3 "C:\tools\ble-courier\cpb1_courier.py" helper --coldpunk "C:\…\ColdPunk"
     QString helperCommand;
-    bool    fastWrites = false;    // Write Without Response (только System)
+    bool    fastWrites = true;     // Write Without Response (только System; ble_link.md §6.6)
 };
 
 BlePrefs blePrefs();

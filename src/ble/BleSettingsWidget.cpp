@@ -33,7 +33,8 @@ BleSettingsWidget::BleSettingsWidget(QWidget *parent)
     m_helper->setToolTip(tr("A program that only relays Bluetooth frames (stdin/stdout JSON). The session, "
                             "the code and the encryption stay in this program, so the helper needs no trust."));
     m_fast = new QCheckBox(tr("Fast writes (Write Without Response)"), this);
-    m_fast->setToolTip(tr("Faster, but some drivers lose frames: the link then drops and you connect again."));
+    m_fast->setToolTip(tr("Several times faster (recommended). If the link keeps dropping during transfers "
+                          "on your computer, turn it off: slower, but every frame is acknowledged."));
     form->addRow(tr("Bluetooth:"), m_backend);
     form->addRow(tr("Helper command:"), m_helper);
     form->addRow(QString(), m_fast);
