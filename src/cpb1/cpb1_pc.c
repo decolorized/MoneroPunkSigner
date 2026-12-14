@@ -1,4 +1,4 @@
-// CPB1 PC endpoint (ColdPunk tools/docs/ble_link.md v2.0, ble_client.md v2.0).
+// CPB1 PC endpoint (ColdPunk tools/docs/ble_link.md v2.1, ble_client.md v2.1).
 // A C port of tools/ble_link/cpb1_client.py (Cpb1Client) without asyncio:
 // the program pumps frames in and out, this file keeps the state.
 //
@@ -11,6 +11,7 @@
 #include "crypto/aead_chacha.h"
 #include "crypto/hash.h"
 #include "crypto/memzero.h"
+#include "crypto/pair.h"
 #include "crypto/pake.h"
 #include "crypto/x25519.h"
 
@@ -30,6 +31,9 @@ extern bool cpa1_os_random(void* out, size_t n);
 #define IN_CONFIRMED 0x01
 #define IN_LINK      0x02
 #define IN_CLOSE     0x03
+#define IN_PAIR_OFFER 0x04                 // 0.3.41, PC -> device
+#define IN_PAIRED    0x05                  // 0.3.41, device -> PC
+#define HF_PAIRED    0x01                  // HELLO / HELLO_R flags: paired handshake
 #define P3_EVT_LOG   0x90
 
 #define SEALED_OVER  (8 + 16)              // ctr + tag
@@ -58,7 +62,17 @@ struct cpb1_pc {
     uint8_t  sk[32], pk[32], nonce[16];    // v1 sk_pc / pk_pc; v2 y_pc / Y_pc
     uint32_t link_id;
     char     program[CPB1_PC_PROG_MAX + 1];
-    uint8_t  hello[55 + CPB1_PC_PROG_MAX];  size_t hello_n;
+    uint8_t  hello[63 + CPB1_PC_PROG_MAX];  size_t hello_n;
+    // pairing (0.3.41, §8.8)
+    bool     pair_mode;                    // paired HELLO sent (no code)
+    bool     pair_offer;                   // offer the static key after a code session
+    uint8_t  pair_priv[32], pair_pub[32];  // s_pc / S_pc
+    char     pc_name[CPB1_PC_PC_NAME_MAX + 1];
+    uint8_t  devs[CPB1_PC_PAIR_DEVS][32];  int n_devs;
+    uint8_t  features;
+    bool     paired, offered, pair_new;
+    int      paired_dev;
+    uint8_t  new_dev_pub[32];
     uint8_t  k_pd[32], k_dp[32];
     char     sas[7];
     bool     keys, code_ok, dev_confirmed;
@@ -118,6 +132,7 @@ static bool  p_random(const cpb1_pc_t* p, void* out, size_t n) {
 static void wipe_keys(cpb1_pc_t* p) {
     mw_memzero(p->sk, sizeof p->sk);
     mw_memzero(p->pk, sizeof p->pk);
+    mw_memzero(p->pair_priv, sizeof p->pair_priv);
     mw_memzero(p->k_pd, sizeof p->k_pd);
     mw_memzero(p->k_dp, sizeof p->k_dp);
     mw_memzero(p->sas, sizeof p->sas);
@@ -267,6 +282,7 @@ cpb1_pc_t* cpb1_pc_create_ex(const cpb1_pc_port_t* port, uint8_t hs_version, con
     p->peer_limit = CPB1_PC_W0;
     p->rx_limit = CPB1_PC_RX_WINDOW;
     p->tries_left = CPB1_PC_CODE_TRIES;
+    p->paired_dev = -1;
 
     bool ok = true;
     if (sk_pc) memcpy(p->sk, sk_pc, 32); else ok = ok && p_random(p, p->sk, 32);
@@ -349,6 +365,8 @@ static void on_abort(cpb1_pc_t* p, const uint8_t* b, uint32_t n) {
     cpb1_pc_error_t e = CPB1_PC_E_ABORT;
     if (r == CPB1_PC_R_USER && p->hs == 1 && p->state == CPB1_PC_CODE) e = CPB1_PC_E_REJECTED;
     else if (r == CPB1_PC_R_CODE && p->hs == 2) e = CPB1_PC_E_WRONG_CODE;
+    if (p->pair_mode && (r == CPB1_PC_R_PAIR || (r == CPB1_PC_R_VERSION && p->state == CPB1_PC_HELLO)))
+        e = CPB1_PC_E_UNPAIRED;            // the device does not know this PC (§8.8)
     else if (r == CPB1_PC_R_VERSION) e = CPB1_PC_E_VERSION;
     else if (r == CPB1_PC_R_NAME) e = CPB1_PC_E_WRONG_DEVICE;
     p->tx_len = 0;
@@ -410,7 +428,64 @@ static void on_hello_r2(cpb1_pc_t* p, const uint8_t* b, uint32_t n, uint32_t now
     p->t_start = now;
 }
 
+// Paired HELLO_R (§8.8): the device's proof is checked against every kept key.
+static void on_hello_rp(cpb1_pc_t* p, const uint8_t* b, uint32_t n, uint32_t now) {
+    if (n < 68 || n != 68u + b[67] || b[67] < 1 || b[67] > CPB1_PC_NAME_MAX) {
+        end(p, CPB1_PC_E_TRANSPORT, CPB1_PC_R_FORMAT, CPB1_PC_R_FORMAT, false); return;
+    }
+    if (b[0] != 2 || b[1] != HF_PAIRED || b[66] != 3) {
+        end(p, CPB1_PC_E_VERSION, CPB1_PC_R_VERSION, CPB1_PC_R_VERSION, false); return;
+    }
+    const unsigned nl = b[67];
+    memcpy(p->dev_name, b + 68, nl); p->dev_name[nl] = 0;
+    for (unsigned i = 0; i < nl; i++)
+        if ((uint8_t)p->dev_name[i] < 0x20 || (uint8_t)p->dev_name[i] > 0x7E) p->dev_name[i] = '?';
+    if (strlen(p->chosen) != nl || memcmp(p->chosen, b + 68, nl) != 0) {
+        end(p, CPB1_PC_E_WRONG_DEVICE, CPB1_PC_R_NAME, CPB1_PC_R_NAME, false); return;
+    }
+    // th = SHA256("ColdPunk-ble-v2p" | len | HELLO | len | HELLO_R without tag_dev)
+    uint8_t th[32], len4[4];
+    mw_sha256_ctx c; mw_sha256_init(&c);
+    mw_sha256_update(&c, (const uint8_t*)"ColdPunk-ble-v2p", 16);
+    put32(len4, (uint32_t)p->hello_n); mw_sha256_update(&c, len4, 4); mw_sha256_update(&c, p->hello, p->hello_n);
+    put32(len4, n - 16);               mw_sha256_update(&c, len4, 4);
+    mw_sha256_update(&c, b, 50); mw_sha256_update(&c, b + 66, n - 66);
+    mw_sha256_final(&c, th);
+    mw_memzero(&c, sizeof c);
+    const uint8_t* E_dev = b + 2;
+    uint8_t tag_pc[16];
+    int found = -1;
+    for (int i = 0; i < p->n_devs && found < 0; i++) {
+        uint8_t isk[32], prk[32], tag_dev[16];
+        if (!mw_pair_isk_pc(isk, p->sk, p->pair_priv, E_dev, p->devs[i], p->pk, p->hello + 2, 20)) {
+            mw_memzero(isk, sizeof isk); continue;
+        }
+        mw_hkdf_extract(prk, th, 32, isk, 32);
+        mw_hkdf_expand(tag_dev, 16, prk, (const uint8_t*)"cpb2 confirm dev", 16);
+        if (mw_ct_equal(tag_dev, b + 50, 16)) {
+            found = i;
+            mw_hkdf_expand(p->k_pd, 32, prk, (const uint8_t*)"cpb2 key pc->dev", 16);
+            mw_hkdf_expand(p->k_dp, 32, prk, (const uint8_t*)"cpb2 key dev->pc", 16);
+            mw_hkdf_expand(tag_pc, 16, prk, (const uint8_t*)"cpb2 confirm pc", 15);
+        }
+        mw_memzero(isk, sizeof isk); mw_memzero(prk, sizeof prk); mw_memzero(tag_dev, sizeof tag_dev);
+    }
+    mw_memzero(p->sk, sizeof p->sk);
+    mw_memzero(th, sizeof th);
+    if (found < 0) {                       // not the paired device: ABORT 10, no fallback
+        end(p, CPB1_PC_E_PAIR_FAIL, CPB1_PC_R_PAIR, CPB1_PC_R_PAIR, false); return;
+    }
+    queue_record(p, REC_CONFIRM, tag_pc, 16);
+    mw_memzero(tag_pc, sizeof tag_pc);
+    p->paired_dev = found;
+    p->keys = true;
+    p->code_ok = true;
+    p->state = CPB1_PC_CONFIRM;
+    p->t_start = now;
+}
+
 static void on_hello_r(cpb1_pc_t* p, const uint8_t* b, uint32_t n, uint32_t now) {
+    if (p->pair_mode) { on_hello_rp(p, b, n, now); return; }
     if (p->hs == 2) { on_hello_r2(p, b, n, now); return; }
     if (n < 52 || n != 52u + b[51] || b[51] < 1 || b[51] > CPB1_PC_NAME_MAX) {
         end(p, CPB1_PC_E_TRANSPORT, CPB1_PC_R_FORMAT, CPB1_PC_R_FORMAT, false); return;
@@ -482,6 +557,7 @@ static void on_sealed(cpb1_pc_t* p, const uint8_t* b, uint32_t n) {
             p_free(p, in); fail_crypto(p); return;
         }
         char id[17]; memcpy(id, in + 2, in[1]); id[in[1]] = 0;
+        p->features = in_n > 2u + in[1] ? in[2 + in[1]] : 0;   // 0.3.41 features byte
         p_free(p, in);
         for (unsigned i = 0; id[i]; i++) if ((uint8_t)id[i] < 0x20 || (uint8_t)id[i] > 0x7E) id[i] = '?';
         char nid[10];
@@ -491,7 +567,24 @@ static void on_sealed(cpb1_pc_t* p, const uint8_t* b, uint32_t n) {
         }
         strcpy(p->dev_id, id);
         p->dev_confirmed = true;
+        p->paired = p->pair_mode;
+        // §8.8: offer this PC's key right after CONFIRMED (code sessions of
+        // devices with FEAT_PAIR only: 0.3.40 would drop the link)
+        if (p->hs == 2 && !p->pair_mode && p->pair_offer && (p->features & CPB1_PC_FEAT_PAIR)) {
+            uint8_t o[32 + 1 + CPB1_PC_PC_NAME_MAX];
+            size_t nn = strlen(p->pc_name);
+            memcpy(o, p->pair_pub, 32); o[32] = (uint8_t)nn; memcpy(o + 33, p->pc_name, nn);
+            if (queue_sealed(p, IN_PAIR_OFFER, o, 33 + nn)) p->offered = true;
+        }
         go_ready_if_both(p);
+        return;
+    }
+    if (in_n >= 1 && in[0] == IN_PAIRED) {         // §8.8: anywhere in the stream, not a reply
+        if (in_n == 33 && p->offered && !mw_ct_is_zero(in + 1, 32)) {
+            memcpy(p->new_dev_pub, in + 1, 32);
+            p->pair_new = true;
+        }
+        p_free(p, in);
         return;
     }
     if (in_n >= 1 && in[0] == IN_LINK) {
@@ -720,6 +813,56 @@ cpb1_code_res_t cpb1_pc_enter_code(cpb1_pc_t* p, const char* typed) {
     return CPB1_CODE_WRONG;
 }
 
+// ------------------------------------------------------------------ pairing (0.3.41, §8.8)
+void cpb1_pc_pair_pub(const uint8_t pc_priv[32], uint8_t pc_pub[32], uint8_t pc_id[8]) {
+    uint8_t pub[32];
+    mw_x25519_base(pub, pc_priv);
+    if (pc_pub) memcpy(pc_pub, pub, 32);
+    if (pc_id) mw_pair_pc_id(pub, pc_id);
+}
+
+uint8_t cpb1_pc_info_flags(const uint8_t* v, size_t n) {
+    return (v && n > 5 && memcmp(v, "CPB1", 4) == 0) ? v[5] : 0;
+}
+
+bool cpb1_pc_use_pairing(cpb1_pc_t* p, const cpb1_pc_pairing_t* pr) {
+    if (!p || !pr || !pr->pc_priv || p->hs != 2 || p->state != CPB1_PC_CODE || p->tx_len)
+        return false;
+    if (pr->n_devs < 0 || pr->n_devs > CPB1_PC_PAIR_DEVS || (pr->n_devs && !pr->dev_pubs)) return false;
+    memcpy(p->pair_priv, pr->pc_priv, 32);
+    mw_x25519_base(p->pair_pub, p->pair_priv);
+    size_t nn = 0;
+    for (const char* s = pr->pc_name ? pr->pc_name : ""; *s && nn < CPB1_PC_PC_NAME_MAX; s++)
+        p->pc_name[nn++] = ((uint8_t)*s >= 0x20 && (uint8_t)*s < 0x7F) ? *s : '?';
+    if (!nn) { memcpy(p->pc_name, "PC", 2); nn = 2; }
+    p->pc_name[nn] = 0;
+    p->pair_offer = pr->offer;
+    if (pr->n_devs == 0) return true;
+    // paired HELLO: 2 | 1 | link_id | nonce_pc | E_pc | pc_id | m | program
+    p->n_devs = pr->n_devs;
+    memcpy(p->devs, pr->dev_pubs, (size_t)pr->n_devs * 32);
+    p->pair_mode = true;
+    mw_x25519_base(p->pk, p->sk);                       // E_pc (p->sk = e_pc)
+    uint8_t* h = p->hello;
+    h[0] = 2; h[1] = HF_PAIRED; put32(h + 2, p->link_id); memcpy(h + 6, p->nonce, 16);
+    memcpy(h + 22, p->pk, 32);
+    mw_pair_pc_id(p->pair_pub, h + 54);
+    size_t m = strlen(p->program);
+    h[62] = (uint8_t)m; if (m) memcpy(h + 63, p->program, m);
+    p->hello_n = 63 + m;
+    queue_record(p, REC_HELLO, p->hello, p->hello_n);
+    p->state = CPB1_PC_HELLO;
+    p->t_start = p->now;
+    return true;
+}
+
+bool cpb1_pc_take_paired(cpb1_pc_t* p, uint8_t dev_pub[32]) {
+    if (!p || !p->pair_new) return false;
+    memcpy(dev_pub, p->new_dev_pub, 32);
+    p->pair_new = false;
+    return true;
+}
+
 // ------------------------------------------------------------------ protocol 3
 bool cpb1_pc_send(cpb1_pc_t* p, const uint8_t* msg, size_t n) {
     if (!p || !msg || n == 0 || p->state == CPB1_PC_ENDED) return false;
@@ -768,6 +911,8 @@ void cpb1_pc_status(const cpb1_pc_t* p, cpb1_pc_status_t* st) {
     if (!p) { st->state = CPB1_PC_ENDED; return; }
     st->state = p->state; st->error = p->error; st->reason = p->reason;
     st->hs_version = p->hs;
+    st->features = p->features; st->paired = p->paired; st->paired_dev = p->paired_dev;
+    st->pair_offered = p->offered; st->pair_new = p->pair_new;
     if (p->code_ok && p->state != CPB1_PC_ENDED) memcpy(st->sas, p->sas, 7);
     strcpy(st->device_name, p->dev_name);
     strcpy(st->device_id, p->dev_id);
@@ -806,6 +951,8 @@ const char* cpb1_pc_error_text(cpb1_pc_error_t e) {
     case CPB1_PC_E_LOST:         return "Bluetooth connection lost";
     case CPB1_PC_E_VERSION:      return "unsupported version";
     case CPB1_PC_E_WRONG_CODE:   return "wrong code";
+    case CPB1_PC_E_UNPAIRED:     return "the device does not know this PC any more";
+    case CPB1_PC_E_PAIR_FAIL:    return "the device did not prove the pairing key";
     }
     return "?";
 }

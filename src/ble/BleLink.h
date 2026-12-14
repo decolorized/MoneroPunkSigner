@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: The Feather Wallet Project
 //
 // BleLink — линк CPB1 по Bluetooth LE с ColdPunk (ColdPunk
-// tools/docs/ble_link.md v2.0, ble_client.md v2.0).
+// tools/docs/ble_link.md v2.1, ble_client.md v2.1).
 //
 // Один на всё приложение (instance()), живёт в UI-потоке: радио (BleRadio)
 // требует цикла событий Qt. Поиск -> выбор имени -> соединение без
@@ -11,6 +11,12 @@
 //     HELLO/HELLO_R/CONFIRM (PAKE, код проверяет устройство) -> READY.
 //     Неверный код рвёт соединение; BleLink сам переподключается к тому же
 //     устройству и снова спрашивает НОВЫЙ код, всего 3 попытки (client §7.2);
+//   привязка (0.3.41, §7.5, необязательная): после сессии с кодом программа
+//     предлагает устройству запомнить ПК (PAIR_OFFER); если на устройстве
+//     поставили галочку, приходит PAIRED и ключ устройства сохраняется в
+//     BlePairing. Следующие соединения с ним — привязанный HELLO без кода.
+//     Устройство не знает ПК (ABORT 10/3) — запись забывается, новое
+//     соединение с кодом; ключ не сошёлся — ошибка, на код НЕ переходим;
 //   версия 1 (0.3.39): HELLO/HELLO_R/REVEAL -> ввод кода (3 попытки) и
 //     «Совпадает» на устройстве -> READY.
 // Дальше сессия живёт до
@@ -78,6 +84,10 @@ public:
         int     codeAttempt = 1;      // v2: номер попытки (соединения) 1..3
         int     codeSecondsLeft = 0;  // до T_CODE
         QString deviceName, deviceId; // из HELLO_R / CONFIRMED
+        bool    paired = false;       // 0.3.41: соединение по привязке, без кода
+        bool    pairTrying = false;   // идёт привязанный HELLO
+        bool    pairOffered = false;  // ушло PAIR_OFFER: ждём галочку на устройстве
+        bool    pairRemembered = false; // пришло PAIRED, ключ сохранён
         int     mtu = 23;
         bool    rxProgress = false; quint32 rxDone = 0, rxTotal = 0;   // §7.2, байты сообщения
         bool    txProgress = false; quint32 txDone = 0, txTotal = 0;
@@ -137,6 +147,8 @@ signals:
     void statsChanged();
     void linkLost(const QString &reason);
     void scanProblem(const QString &text);
+    // 0.3.41: сообщение о привязке для пользователя («Устройство запомнило этот ПК…»).
+    void pairingNotice(const QString &text);
 
 private slots:
     void pump();
@@ -154,6 +166,10 @@ private:
     void onFrame(const QByteArray &frame);
     void onRadioClosed(const QString &why);
     bool retryAfterWrongCode();
+    bool retryUnpaired();
+    void scheduleReopen();
+    void setupPairing(cpb1_pc *pc, uint8_t infoFlags);
+    void checkPaired();
     void reopen();
     void updateStats();
     void markDuplicates();
@@ -173,6 +189,9 @@ private:
     bool    m_codeSent = false;       // v2: HELLO с кодом ушёл
     int     m_attempt = 1;            // v2: попытка (соединение) 1..kCodeAttempts
     bool    m_retrying = false;       // v2: разрыв после неверного кода, ждём нового соединения
+    bool    m_noPairing = false;      // 0.3.41: устройство не знает ПК — это соединение с кодом
+    bool    m_pairTry = false;        // это соединение — привязанный HELLO
+    QList<QByteArray> m_pairKeys;     // ключи устройств, которыми проверяли HELLO_R
 
     mutable std::mutex m_pcMx;        // ядро (UI-поток и поток операции)
     ::cpb1_pc *m_pc = nullptr;

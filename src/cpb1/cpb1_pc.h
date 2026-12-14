@@ -1,8 +1,8 @@
 // ============================================================================
 // CPB1 - the Bluetooth LE link, PC side.
 //
-// Normative description: ColdPunk tools/docs/ble_link.md (v2.0) and
-// tools/docs/ble_client.md (v2.0). This is a C port of the reference client
+// Normative description: ColdPunk tools/docs/ble_link.md (v2.1) and
+// tools/docs/ble_client.md (v2.1). This is a C port of the reference client
 // tools/ble_link/cpb1_client.py: transport frames, credits, the record
 // stream, the session, SEALED records with protocol 3 inside and the
 // progress "X of Y".
@@ -13,6 +13,11 @@
 //     X25519, crypto/pake.h) and the DEVICE checks the PC's confirmation.
 //     A wrong code ends the connection (ABORT 9); the program reconnects for
 //     the next try (client §7.2).
+//   2 + pairing (firmware 0.3.41, ble_link.md §8.8, optional): after a code
+//     session the PC offers its static key (PAIR_OFFER); when the user ticks
+//     «Запомнить этот ПК» the device answers PAIRED with its static key. Later
+//     connections send a paired HELLO instead of asking for the code
+//     (cpb1_pc_use_pairing), both sides prove their static keys.
 //   1 (firmware 0.3.39): commit + SAS, the code typed on the PC is compared
 //     here, «Совпадает» on the device (ble_link.md §8.7).
 //
@@ -75,6 +80,14 @@ extern "C" {
 #define CPB1_PC_R_FORMAT   7
 #define CPB1_PC_R_NAME     8
 #define CPB1_PC_R_CODE     9          // v2: wrong code (tag_dev / tag_pc did not match)
+#define CPB1_PC_R_PAIR    10          // 0.3.41: paired HELLO unknown / not proved (§8.8)
+
+// INFO flags (byte 5) and CONFIRMED features (byte after the ID), 0.3.41
+#define CPB1_PC_INFO_PAIR    0x02     // the device takes paired HELLOs and PAIR_OFFER
+#define CPB1_PC_FEAT_PAIR    0x01     // this session may send PAIR_OFFER
+#define CPB1_PC_FEAT_PAIRED  0x02     // this session was opened with the pairing keys
+#define CPB1_PC_PAIR_DEVS    8        // device keys tried with one paired HELLO
+#define CPB1_PC_PC_NAME_MAX  32
 
 // Fills `out` with `n` bytes from the OS random generator (src/cpa1/cpa1_os_random.c).
 typedef bool (*cpb1_random_fn)(void* out, size_t n);
@@ -110,8 +123,12 @@ typedef enum {
     CPB1_PC_E_CANCELLED,       // cpb1_pc_close() before READY (ABORT 2 sent)
     CPB1_PC_E_LOST,            // cpb1_pc_link_lost(): the radio link dropped
     CPB1_PC_E_VERSION,         // the device speaks another CPB1 / protocol version (ABORT 3)
-    CPB1_PC_E_WRONG_CODE       // v2: wrong code (tag_dev did not match: ABORT 9 sent, or the
+    CPB1_PC_E_WRONG_CODE,      // v2: wrong code (tag_dev did not match: ABORT 9 sent, or the
                                // device sent ABORT 9). A new connection = a new code (§7.2)
+    CPB1_PC_E_UNPAIRED,        // paired HELLO: the device does not know this PC (ABORT 10, or
+                               // ABORT 3 from 0.3.40): forget it, connect again with the code
+    CPB1_PC_E_PAIR_FAIL        // paired HELLO: tag_dev matched none of the kept device keys
+                               // (ABORT 10 sent): NOT the paired device, no fallback to the code
 } cpb1_pc_error_t;
 
 typedef struct {
@@ -123,6 +140,12 @@ typedef struct {
     char     device_name[CPB1_PC_NAME_MAX + 1];   // from HELLO_R
     char     device_id[17];    // from CONFIRMED ("1A2B-3C4D", "" without an eFuse key)
     bool     code_ok;          // typed correctly (v2: tag_dev matched)
+    // pairing (0.3.41, §8.8)
+    uint8_t  features;         // CONFIRMED features byte (0 before 0.3.41)
+    bool     paired;           // this session was opened with the pairing keys (no code)
+    int      paired_dev;       // index of the device key that matched (-1: none)
+    bool     pair_offered;     // PAIR_OFFER went out in this session
+    bool     pair_new;         // PAIRED arrived: cpb1_pc_take_paired() gives the key
     bool     dev_confirmed;    // SEALED{CONFIRMED} opened (v1: held until the code is typed)
     uint8_t  code_tries_left;  // v1 only
     uint32_t link_id;
@@ -156,6 +179,26 @@ cpb1_pc_t* cpb1_pc_create_ex(const cpb1_pc_port_t* port, uint8_t hs_version, con
                              const char* program, uint16_t mtu, uint32_t now_ms,
                              const uint8_t secret[32], const uint8_t nonce_pc[16], uint32_t link_id);
 void       cpb1_pc_destroy(cpb1_pc_t* p);     // wipes keys and buffers
+
+// ---- pairing (0.3.41, ble_link.md §8.8, client §7.5)
+typedef struct {
+    const uint8_t* pc_priv;                 // this PC's static X25519 secret (32); NULL: no pairing
+    const char*    pc_name;                 // shown with the offer on the device (ASCII, <= 32)
+    bool           offer;                   // code session: PAIR_OFFER when CONFIRMED has FEAT_PAIR
+    const uint8_t (*dev_pubs)[32];          // paired connect: kept device keys to try
+    int            n_devs;                  // 0: ask for the code; > 0: paired HELLO now
+} cpb1_pc_pairing_t;
+// Right after cpb1_pc_create (v2, INFO has CPB1_PC_INFO_PAIR, state CODE).
+// n_devs > 0: the paired HELLO is queued at once (state HELLO, no code).
+// The secret given to cpb1_pc_create_ex is used as e_pc then (tests).
+// False: not now / bad arguments (nothing changes).
+bool       cpb1_pc_use_pairing(cpb1_pc_t* p, const cpb1_pc_pairing_t* pair);
+// The device sent PAIRED (status.pair_new): its static key, once. False: none.
+bool       cpb1_pc_take_paired(cpb1_pc_t* p, uint8_t dev_pub[32]);
+// INFO byte 5 (flags), 0 when the value is too short.
+uint8_t    cpb1_pc_info_flags(const uint8_t* v, size_t n);
+// This PC's public key and the pc_id the device shows (first bytes).
+void       cpb1_pc_pair_pub(const uint8_t pc_priv[32], uint8_t pc_pub[32], uint8_t pc_id[8]);
 
 // The MTU changed (some stacks report it after the connection).
 void       cpb1_pc_set_mtu(cpb1_pc_t* p, uint16_t mtu);

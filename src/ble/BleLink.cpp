@@ -10,8 +10,12 @@
 #include <QMetaObject>
 #include <QTimer>
 
+#include <cstring>
+
 #include <vector>
 
+#include "BlePairing.h"
+#include "BlePrefs.h"
 #include "cpb1_pc.h"
 
 namespace MwBle {
@@ -37,6 +41,7 @@ QString reasonText(int r)
     case 7: return QStringLiteral("bad record or frame");
     case 8: return QStringLiteral("another device was chosen");
     case 9: return QStringLiteral("wrong code");
+    case 10: return QStringLiteral("this PC is not paired with the device");
     default: return QStringLiteral("reason %1").arg(r);
     }
 }
@@ -213,6 +218,9 @@ bool BleLink::connectTo(const Device &dev, const QString &programName, QString *
     m_codeSent = false;
     m_attempt = 1;
     m_retrying = false;
+    m_noPairing = false;
+    m_pairTry = false;
+    m_pairKeys.clear();
     m_closing = false;
     {
         std::lock_guard<std::mutex> lk(m_mx);
@@ -261,6 +269,7 @@ void BleLink::onOpened(int mtu, const QByteArray &info)
         fail(tr("cannot start the Bluetooth session (no memory or no OS randomness)"));
         return;
     }
+    setupPairing(pc, cpb1_pc_info_flags(reinterpret_cast<const uint8_t *>(info.constData()), size_t(info.size())));
     {
         std::lock_guard<std::mutex> pl(m_pcMx);
         if (m_pc)
@@ -272,8 +281,92 @@ void BleLink::onOpened(int mtu, const QByteArray &info)
         m_stats.mtu = mtu;
         m_stats.hsVersion = hs;
         m_stats.codeAttempt = m_attempt;
+        m_stats.pairTrying = m_pairTry;
     }
     pump();   // CREDIT (v1 и HELLO) сразу после подписки на TX; v2 — затем спросить код
+}
+
+// 0.3.41, client §7.5: привязанный HELLO, если устройство его понимает и для
+// него есть ключи; иначе (сессия с кодом) — предложить устройству запомнить ПК.
+void BleLink::setupPairing(::cpb1_pc *pc, uint8_t infoFlags)
+{
+    m_pairTry = false;
+    m_pairKeys.clear();
+    cpb1_pc_status_t st;
+    cpb1_pc_status(pc, &st);
+    BlePairing &store = BlePairing::instance();
+    if (st.hs_version != 2 || !(infoFlags & CPB1_PC_INFO_PAIR) || !blePrefs().pairing || !store.usable())
+        return;
+    const QString id = BlePairing::idFromName(m_chosen.name);
+    QList<QByteArray> keys = m_noPairing ? QList<QByteArray>() : store.candidates(QStringLiteral("ble"), id);
+    while (keys.size() > CPB1_PC_PAIR_DEVS)   // самые новые записи — в конце
+        keys.removeFirst();
+    QString err;
+    QByteArray priv = store.key(!keys.isEmpty() ? false : true, &err);
+    if (priv.size() != 32) {
+        if (!err.isEmpty())
+            qWarning() << "[BleLink] pairing unavailable:" << err;
+        return;
+    }
+    std::vector<uint8_t> devs(size_t(keys.size()) * 32);
+    for (int i = 0; i < keys.size(); i++)
+        memcpy(devs.data() + 32 * i, keys[i].constData(), 32);
+    const QByteArray name = BlePairing::pcName();
+    cpb1_pc_pairing_t pr{};
+    pr.pc_priv = reinterpret_cast<const uint8_t *>(priv.constData());
+    pr.pc_name = name.constData();
+    pr.offer = true;
+    pr.dev_pubs = keys.isEmpty() ? nullptr : reinterpret_cast<const uint8_t (*)[32]>(devs.data());
+    pr.n_devs = keys.size();
+    const bool ok = cpb1_pc_use_pairing(pc, &pr);
+    priv.fill(0);
+    if (!ok) {
+        qWarning() << "[BleLink] pairing setup refused by the session core";
+        return;
+    }
+    m_pairTry = !keys.isEmpty();
+    m_pairKeys = keys;
+    if (m_pairTry) {
+        const QByteArray pid = store.pcId();
+        qInfo() << "[BleLink] paired connect: pc_id" << pid.left(4).toHex() << "keys" << keys.size();
+    }
+}
+
+// PAIRED от устройства (client §7.5 п. 3): сохранить его ключ.
+void BleLink::checkPaired()
+{
+    uint8_t key[32];
+    cpb1_pc_status_t st;
+    bool got;
+    {
+        std::lock_guard<std::mutex> pl(m_pcMx);
+        if (!m_pc)
+            return;
+        got = cpb1_pc_take_paired(m_pc, key);
+        cpb1_pc_status(m_pc, &st);
+    }
+    if (!got)
+        return;
+    const QByteArray dev(reinterpret_cast<const char *>(key), 32);
+    memset(key, 0, sizeof key);
+    QString id = QString::fromLatin1(st.device_id);
+    if (id.isEmpty())
+        id = BlePairing::idFromName(m_chosen.name);
+    QString err;
+    const bool ok = BlePairing::instance().remember(QStringLiteral("ble"), dev, id, m_chosen.name, &err);
+    {
+        std::lock_guard<std::mutex> lk(m_mx);
+        m_stats.pairRemembered = ok;
+        m_stats.pairOffered = false;
+    }
+    if (ok) {
+        qInfo() << "[BleLink] the device remembered this PC (id" << id << ")";
+        emit pairingNotice(tr("The device remembered this PC: next time no code is needed"));
+    } else {
+        qWarning() << "[BleLink] cannot save the pairing:" << err;
+        emit pairingNotice(tr("The device remembered this PC, but the program could not save the pairing (%1)").arg(err));
+    }
+    emit statsChanged();
 }
 
 void BleLink::onFrame(const QByteArray &frame)
@@ -309,7 +402,7 @@ void BleLink::onRadioClosed(const QString &why)
             endSession(QString(), true);
         return;
     }
-    if (had && retryAfterWrongCode())
+    if (had && (retryAfterWrongCode() || retryUnpaired()))
         return;
     QString text = endText();
     if (text.isEmpty())
@@ -370,6 +463,11 @@ QString BleLink::endText() const
         return tr("Connection lost. Type the new code from the device screen after reconnecting");
     case CPB1_PC_E_VERSION:
         return tr("The program and the device use different versions. Update the program or the firmware");
+    case CPB1_PC_E_UNPAIRED:
+        return tr("The device no longer knows this PC. Connect again and type the code from the device screen");
+    case CPB1_PC_E_PAIR_FAIL:
+        return tr("The device did not prove the pairing key: this is not the paired device (or it was reset). "
+                  "If it was reset, forget the paired devices in Settings → ColdPunk and connect with the code");
     }
     return QString::fromLatin1(cpb1_pc_error_text(st.error));
 }
@@ -568,8 +666,10 @@ void BleLink::pump()
         m_lastUse = nowMs();
         setState(Ready);
     }
+    if (st.pair_new)
+        checkPaired();
     if (st.state == CPB1_PC_ENDED && drop) {
-        if (retryAfterWrongCode())
+        if (retryAfterWrongCode() || retryUnpaired())
             return;
         const QString text = endText();
         endSession(text, text.isEmpty());
@@ -608,12 +708,58 @@ bool BleLink::retryAfterWrongCode()
         m_stats.codeSecondsLeft = 0;
     }
     qInfo() << "[BleLink] wrong code: reconnecting, attempt" << m_attempt << "of" << kCodeAttempts;
+    emit codeWrong(m_attempt);
+    scheduleReopen();
+    return true;
+}
+
+// 0.3.41, client §7.5 п. 4: устройство не знает этот ПК (ABORT 10/3 на
+// привязанный HELLO) — забыть запись этого ID и подключиться заново с кодом.
+bool BleLink::retryUnpaired()
+{
+    cpb1_pc_status_t st;
+    {
+        std::lock_guard<std::mutex> pl(m_pcMx);
+        if (!m_pc)
+            return false;
+        cpb1_pc_status(m_pc, &st);
+    }
+    if (st.state != CPB1_PC_ENDED || st.error != CPB1_PC_E_UNPAIRED || m_closing || m_noPairing || !m_radio)
+        return false;
+    {
+        std::lock_guard<std::mutex> pl(m_pcMx);
+        cpb1_pc_destroy(m_pc);
+        m_pc = nullptr;
+    }
+    const QString id = BlePairing::idFromName(m_chosen.name);
+    int n = 0;
+    if (!id.isEmpty())   // имя без ID: чья это запись, неизвестно — ничего не трогаем
+        n = BlePairing::instance().forget(QStringLiteral("ble"), QByteArray(), id);
+    qInfo() << "[BleLink] the device does not know this PC (reason" << st.reason << "): forgot" << n
+            << "record(s), reconnecting with the code";
+    m_noPairing = true;
+    m_pairTry = false;
+    m_pairKeys.clear();
+    m_codeAsked = false;
+    m_codeSent = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mx);
+        m_stats.pairTrying = false;
+        m_stats.paired = false;
+    }
+    emit pairingNotice(tr("The device no longer knows this PC. Type the code from the device screen"));
+    scheduleReopen();
+    return true;
+}
+
+// Разрыв и новое соединение с тем же устройством через kRetryDelayMs.
+void BleLink::scheduleReopen()
+{
+    m_retrying = true;
     m_radio->close();
     setState(Connecting);
-    emit codeWrong(m_attempt);
     emit statsChanged();
     QTimer::singleShot(kRetryDelayMs, this, &BleLink::reopen);
-    return true;
 }
 
 void BleLink::reopen()
@@ -638,9 +784,11 @@ void BleLink::updateStats()
         cpb1_pc_status(m_pc, &st);
     }
     const qint64 t = nowMs();
+    bool announceOffer = false;
     {
         std::lock_guard<std::mutex> lk(m_mx);
         Stats &s = m_stats;
+        const bool offerSeen = s.pairOffered;
         s.codeOk = st.code_ok;
         s.devConfirmed = st.dev_confirmed;
         s.hsVersion = st.hs_version;
@@ -649,6 +797,12 @@ void BleLink::updateStats()
         s.codeChecking = st.hs_version == 2 && m_codeSent && st.state != CPB1_PC_READY;
         if (st.device_name[0]) s.deviceName = QString::fromLatin1(st.device_name);
         s.deviceId = QString::fromLatin1(st.device_id);
+        s.paired = st.paired && st.state == CPB1_PC_READY;
+        s.pairTrying = m_pairTry && st.state != CPB1_PC_READY && st.state != CPB1_PC_ENDED;
+        if (st.pair_offered && !s.pairRemembered && !offerSeen) {
+            s.pairOffered = true;
+            announceOffer = true;
+        }
         s.mtu = st.mtu;
         s.rxProgress = st.rx_prog; s.rxDone = st.rx_done; s.rxTotal = st.rx_total;
         s.txProgress = st.tx_prog; s.txDone = st.tx_done; s.txTotal = st.tx_total;
@@ -667,6 +821,8 @@ void BleLink::updateStats()
             ? double(m_speed.back().bytes - m_speed.front().bytes) / 1.024 / double(m_speed.back().ms - m_speed.front().ms)
             : 0.0;
     }
+    if (announceOffer)
+        emit pairingNotice(tr("To connect without the code next time, tick «Запомнить этот ПК» on the device"));
     emit statsChanged();
 }
 

@@ -5,15 +5,19 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDir>
+#include <QFile>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QVBoxLayout>
 
 #include "BleConnectDialog.h"
 #include "BleLink.h"
+#include "BlePairing.h"
 #include "BlePrefs.h"
 
 namespace MwBle {
@@ -38,7 +42,19 @@ BleSettingsWidget::BleSettingsWidget(QWidget *parent)
     form->addRow(tr("Bluetooth:"), m_backend);
     form->addRow(tr("Helper command:"), m_helper);
     form->addRow(QString(), m_fast);
+    m_pairing = new QCheckBox(tr("Connect to paired devices without the code"), this);
+    m_pairing->setToolTip(tr("ColdPunk firmware 0.3.41+: after a connection with the code the device offers "
+                             "«Запомнить этот ПК». Once ticked, later connections need no code; both sides "
+                             "prove their keys. Signing is still confirmed on the device."));
+    form->addRow(QString(), m_pairing);
+    auto *prow = new QHBoxLayout();
+    m_pairInfo = new QLabel(this);
+    m_pairInfo->setWordWrap(true);
+    m_forget = new QPushButton(tr("Forget paired devices"), this);
+    prow->addWidget(m_pairInfo, 1);
+    prow->addWidget(m_forget);
     lay->addLayout(form);
+    lay->addLayout(prow);
 
     m_note = new QLabel(this);
     m_note->setWordWrap(true);
@@ -58,11 +74,26 @@ BleSettingsWidget::BleSettingsWidget(QWidget *parent)
     m_backend->setCurrentIndex(qMax(0, m_backend->findData(int(p.backend))));
     m_helper->setText(p.helperCommand);
     m_fast->setChecked(p.fastWrites);
+    m_pairing->setChecked(p.pairing);
     m_filling = false;
 
     connect(m_backend, &QComboBox::currentIndexChanged, this, &BleSettingsWidget::save);
     connect(m_helper, &QLineEdit::editingFinished, this, &BleSettingsWidget::save);
     connect(m_fast, &QCheckBox::toggled, this, &BleSettingsWidget::save);
+    connect(m_pairing, &QCheckBox::toggled, this, &BleSettingsWidget::save);
+    connect(m_forget, &QPushButton::clicked, this, [this] {
+        BlePairing &store = BlePairing::instance();
+        const auto r = QMessageBox::question(this, tr("Forget paired devices"),
+            tr("Delete this PC's pairing key and the list of paired devices (%1)?\n\n"
+               "Every device will ask for the code again. The file is shared with mwlink, so it "
+               "forgets them too. On the device the PC is removed in Settings → «Привязанные ПК».")
+                .arg(QDir::toNativeSeparators(store.path())));
+        if (r != QMessageBox::Yes)
+            return;
+        store.forgetAll();
+        refreshPairing();
+    });
+    connect(BleLink::instance(), &BleLink::pairingNotice, this, &BleSettingsWidget::refreshPairing);
     connect(m_btn, &QPushButton::clicked, this, [this] {
         BleLink *link = BleLink::instance();
         const BleLink::State s = link->state();
@@ -86,6 +117,7 @@ void BleSettingsWidget::save()
     p.backend = Backend(m_backend->currentData().toInt());
     p.helperCommand = m_helper->text().trimmed();
     p.fastWrites = m_fast->isChecked();
+    p.pairing = m_pairing->isChecked();
     setBlePrefs(p);
     refreshState();
 }
@@ -101,10 +133,12 @@ void BleSettingsWidget::refreshState()
     else
         m_note->setText(tr("Automatic: the computer's own Bluetooth (Windows 10+, BlueZ on Linux, "
                            "Core Bluetooth on macOS). The helper program is only a fallback."));
+    refreshPairing();
     BleLink *link = BleLink::instance();
     switch (link->state()) {
     case BleLink::Ready:
-        m_state->setText(tr("Connected: %1").arg(link->describe()));
+        m_state->setText(link->stats().paired ? tr("Connected (paired, no code): %1").arg(link->describe())
+                                              : tr("Connected: %1").arg(link->describe()));
         m_btn->setText(tr("Disconnect"));
         break;
     case BleLink::Connecting:
@@ -121,6 +155,26 @@ void BleSettingsWidget::refreshState()
         m_btn->setText(tr("Connect…"));
         break;
     }
+}
+
+void BleSettingsWidget::refreshPairing()
+{
+    BlePairing &store = BlePairing::instance();
+    if (!store.usable()) {
+        m_pairing->setEnabled(false);
+        m_forget->setEnabled(false);
+        m_pairInfo->setText(tr("Pairing is turned off (COLDPUNK_PAIRING=off)."));
+        return;
+    }
+    m_pairing->setEnabled(true);
+    const QList<BlePairing::Record> devs = store.devices(QStringLiteral("ble"));
+    const int all = store.devices().size();
+    QStringList names;
+    for (const BlePairing::Record &r : devs)
+        names << (r.name.isEmpty() ? (r.deviceId.isEmpty() ? tr("unnamed") : r.deviceId) : r.name);
+    m_pairInfo->setText(devs.isEmpty() ? tr("No paired devices.")
+                                       : tr("Paired: %1").arg(names.join(QStringLiteral(", "))));
+    m_forget->setEnabled(all > 0 || QFile::exists(store.path()));
 }
 
 } // namespace MwBle

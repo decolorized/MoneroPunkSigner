@@ -1,8 +1,14 @@
 // A fake Bluetooth helper for test_ble_link (ble_client.md §5.6 protocol on
 // stdin/stdout) with the DEVICE code of the firmware (src/cpb1/tests/device)
-// instead of a radio (firmware 0.3.40, handshake v2). On every connection
+// instead of a radio (firmware 0.3.41, handshake v2). On every connection
 // it writes the device's NEW code (the one on the device screen) to the file
 // argv[1]; the test types it into the program.
+//
+// argv[2] = "pair=<file>": the device keeps paired PCs (§8.8) in <file> (its
+// static key and the table, kept between helper processes) and the user
+// "ticks «Запомнить этот ПК»" at once for every offer. If <file>.forget
+// exists when a connection opens, the device forgets every PC first (and the
+// marker goes).
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +19,14 @@
 
 static const char* g_sas_file;
 static cpb1_dev_t* g_dev;
+static const char* g_pair_file;      // NULL: pairing off
+static mw_pair_table_t g_pairs;
+
+static void pairs_save(void) {
+    FILE* f = fopen(g_pair_file, "wb");
+    if (f) { fwrite(&g_pairs, sizeof g_pairs, 1, f); fclose(f); }
+}
+static void pairs_load(void);
 
 static void dev_random(void* out, size_t n) {
     static unsigned s = 777;
@@ -36,6 +50,20 @@ static size_t dev_handle(const uint8_t* msg, size_t len, uint8_t* out, size_t ca
     return n;
 }
 
+static void pairs_load(void) {
+    FILE* f = fopen(g_pair_file, "rb");
+    if (!f || fread(&g_pairs, sizeof g_pairs, 1, f) != 1) {
+        memset(&g_pairs, 0, sizeof g_pairs);
+        mw_pair_new_dev_key(&g_pairs, dev_random);
+        pairs_save();
+    }
+    if (f) fclose(f);
+    char marker[1024];
+    snprintf(marker, sizeof marker, "%s.forget", g_pair_file);
+    FILE* m = fopen(marker, "rb");
+    if (m) { fclose(m); remove(marker); g_pairs.n = 0; pairs_save(); }
+}
+
 static void hexout(const uint8_t* b, size_t n) { for (size_t i = 0; i < n; i++) printf("%02x", b[i]); }
 static size_t unhex(const char* h, uint8_t* out, size_t cap) {
     size_t n = 0;
@@ -49,6 +77,15 @@ static size_t unhex(const char* h, uint8_t* out, size_t cap) {
 static void flush(void) {
     static uint8_t f[600];
     size_t n;
+    if (g_pair_file) {               // the user ticks the box at once
+        cpb1_status_t ps; cpb1_dev_status(g_dev, &ps);
+        if (ps.pair_offer && !ps.pair_sent
+            && mw_pair_add(&g_pairs, ps.pair_offer_pub, (const uint8_t*)ps.pair_offer_name, strlen(ps.pair_offer_name))) {
+            pairs_save();
+            cpb1_dev_set_pairs(g_dev, &g_pairs);
+            cpb1_dev_pair_accept(g_dev, g_pairs.dev_pub);
+        }
+    }
     while ((n = cpb1_dev_next_frame(g_dev, f, 182)) > 0) {
         printf("{\"ev\":\"notify\",\"frame\":\""); hexout(f, n); printf("\"}\n");
     }
@@ -62,6 +99,7 @@ static void flush(void) {
 
 int main(int argc, char** argv) {
     g_sas_file = argc > 1 ? argv[1] : "sas.txt";
+    if (argc > 2 && strncmp(argv[2], "pair=", 5) == 0) g_pair_file = argv[2] + 5;
     cpb1_port_t p; memset(&p, 0, sizeof p);
     p.handle = dev_handle; p.random = dev_random;
     g_dev = cpb1_dev_create(&p, CPB1_RX_WINDOW);
@@ -74,6 +112,7 @@ int main(int argc, char** argv) {
         if (strstr(line, "\"op\":\"scan\"")) {
             printf("{\"ev\":\"dev\",\"name\":\"%s\",\"handle\":\"AA:BB:CC:DD:EE:01\",\"rssi\":-55}\n", name);
         } else if (strstr(line, "\"op\":\"open\"")) {
+            if (g_pair_file) { pairs_load(); cpb1_dev_set_pairs(g_dev, &g_pairs); }
             cpb1_dev_connect(g_dev, 185, 1000);
             cpb1_dev_subscribe(g_dev, true);
             cpb1_status_t st; cpb1_dev_status(g_dev, &st);   // the new code on the screen

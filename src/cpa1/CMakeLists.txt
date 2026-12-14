@@ -6,7 +6,7 @@
 #                         здесь: обновлять копированием из прошивки целиком.
 #   cpa1_pc.c/.h        — роль ПК (порт cpa1_proto.py + правила курьера).
 #   cpa1_os_random.c    — ГСЧ ОС (Windows / macOS / Linux / BSD).
-#   cpa1_mw_random.c    — mw_random_bytes() для crypto/pake.c (через ГСЧ ОС).
+#   cpa1_mw_random.c    — mw_random_bytes() для crypto/pake.c, pair.c (через ГСЧ ОС).
 #
 # Без Qt и без платформы; C99. Тесты: -DCPA1_BUILD_TESTS=ON, затем ctest.
 
@@ -16,6 +16,7 @@ if (NOT TARGET feather_mwcrypto)
         cpa1_os_random.c
         cpa1_mw_random.c
         crypto/pake.c
+        crypto/pair.c
         crypto/x25519.c
         crypto/aead_chacha.c
         crypto/sha2.c

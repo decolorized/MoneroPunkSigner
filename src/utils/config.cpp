@@ -141,6 +141,7 @@ static const QHash<Config::ConfigKey, ConfigDirective> configStrings = {
         {Config::bleHelperCommand, {QS("bleHelperCommand"), ""}},
         {Config::bleFastWrites, {QS("bleFastWrites"), false}},
         {Config::bleSafeWrites, {QS("bleSafeWrites"), false}},
+        {Config::blePairing, {QS("blePairing"), true}},
 };
 
 

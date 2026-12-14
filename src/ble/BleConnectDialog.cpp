@@ -156,6 +156,13 @@ BleConnectDialog::BleConnectDialog(QWidget *parent)
         m_codeEdit->clear();
         onStateChanged(BleLink::instance()->state());
     });
+    connect(link, &BleLink::pairingNotice, this, [this](const QString &t) {   // 0.3.41, client §7.5
+        if (BleLink::instance()->state() == BleLink::Ready)
+            m_pairNote = t;
+        else
+            m_codeNote = t;       // «устройство больше не знает этот ПК — введите код»
+        onStateChanged(BleLink::instance()->state());
+    });
     connect(link, &BleLink::scanProblem, this, [this](const QString &t) {
         if (!t.isEmpty())
             m_status->setText(tr("Bluetooth: %1").arg(t));
@@ -253,6 +260,7 @@ void BleConnectDialog::onConnectClicked()
         }
         QString err;
         m_codeNote.clear();
+        m_pairNote.clear();
         if (!link->connectTo(d, m_programName, &err))
             m_status->setText(err);
         break;
@@ -316,7 +324,8 @@ void BleConnectDialog::onStateChanged(int state)
                               : tr("Searching…"));
         break;
     case BleLink::Connecting:
-        m_title->setText(tr("Connecting to %1…").arg(name));
+        m_title->setText(s.pairTrying ? tr("Connecting to %1 (paired, no code)…").arg(name)
+                                      : tr("Connecting to %1…").arg(name));
         m_code->clear();
         m_codeText->setText(m_codeNote);     // v2: «Код неверный…» на время переподключения
         m_status->clear();
@@ -348,9 +357,14 @@ void BleConnectDialog::onStateChanged(int state)
         m_status->setText(s.codeChecking ? QString() : tr("%n second(s) left", nullptr, s.codeSecondsLeft));
         break;
     case BleLink::Ready:
-        m_title->setText(tr("Connected: ColdPunk %1").arg(s.deviceId.isEmpty() ? name : s.deviceId));
+        m_title->setText(s.paired
+            ? tr("Connected: ColdPunk %1 · paired, no code").arg(s.deviceId.isEmpty() ? name : s.deviceId)
+            : tr("Connected: ColdPunk %1").arg(s.deviceId.isEmpty() ? name : s.deviceId));
         m_code->clear();
-        m_codeText->setText(tr("The link is encrypted. You can close this window; the connection stays."));
+        m_codeText->setText(m_pairNote.isEmpty()
+            ? tr("The link is encrypted. You can close this window; the connection stays.")
+            : tr("The link is encrypted. You can close this window; the connection stays.")
+                  + QStringLiteral("\n") + m_pairNote);
         m_status->clear();
         if (m_connectAndClose && isVisible())
             QTimer::singleShot(800, this, [this] {

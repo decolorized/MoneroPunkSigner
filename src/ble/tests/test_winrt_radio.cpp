@@ -106,6 +106,7 @@ static QString readSas(const QString &f)
 
 int main(int argc, char **argv)
 {
+    qputenv("COLDPUNK_PAIRING", "off");   // не трогать ~/.coldpunk пользователя
     QCoreApplication app(argc, argv);
     const QString helper;
     QTemporaryDir tmp;

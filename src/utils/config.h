@@ -155,6 +155,7 @@ public:
         bleHelperCommand,    // helper process command line (ble_client.md §5.6)
         bleFastWrites,       // old (until 2026-12-14), not read any more
         bleSafeWrites,       // Bluetooth: Write With Response (slow); off = Write Without Response
+        blePairing,          // Bluetooth: pairing without the code (firmware 0.3.41), default on
     };
 
     enum PrivacyLevel {

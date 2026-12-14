@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # feather_ble — линк CPB1 по Bluetooth LE с ColdPunk (третий транспорт рядом с
-# USB HID и звуком). ColdPunk tools/docs/ble_link.md v2.0, ble_client.md v2.0.
+# USB HID и звуком). ColdPunk tools/docs/ble_link.md v2.1, ble_client.md v2.1.
 #
 #   BleRadio               — интерфейс радио
 #   WinRtBleRadio + winrt/ — Windows: родной Bluetooth LE через WinRT ABI
@@ -12,6 +12,7 @@
 #   BleTransport           — MwLink::ITransport поверх BleLink
 #   BleConnectDialog       — «Connect ColdPunk by Bluetooth»
 #   BlePrefs, BleSettingsWidget — настройки
+#   BlePairing             — привязанные устройства (0.3.41), файл общий с mwlink
 #
 # Нужны цели feather_hid (MwLink, Wallet, ITransport) и feather_cpb1.
 # На Linux/macOS Qt Bluetooth необязателен: без него работает только помощник.
@@ -36,6 +37,8 @@ add_library(feather_ble STATIC
     BleConnectDialog.cpp
     BlePrefs.h
     BlePrefs.cpp
+    BlePairing.h
+    BlePairing.cpp
     BleSettingsWidget.h
     BleSettingsWidget.cpp
 )

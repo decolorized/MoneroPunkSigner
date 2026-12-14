@@ -66,6 +66,7 @@ private:
     QLineEdit   *m_codeEdit = nullptr;
     QPushButton *m_codeBtn = nullptr;
     QString      m_codeNote;
+    QString      m_pairNote;     // 0.3.41: «поставьте галочку…» / «устройство запомнило…»
     QLabel      *m_status = nullptr;
     QProgressBar *m_progress = nullptr;
     QLabel      *m_details = nullptr;

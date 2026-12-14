@@ -11,6 +11,11 @@
   ColdPunk/src/crypto/x25519.c/.h (с mw_x25519_map), pake.c/.h, aead_chacha.c/.h,
                      sha2.c, hmac_pbkdf2.c, hash.h, memzero.c/.h, random.h  -> crypto/
 
+Прошивка ColdPunk 0.3.41, скопировано 2026-12-14 без изменений (привязка ПК без
+кода, ble_link.md §8.8, audio_link.md §10.8; нужен Bluetooth-линку src/cpb1):
+
+  ColdPunk/src/crypto/pair.c/.h  -> crypto/
+
 Только для тестов, прошивка 0.3.39 (рукопожатие v1, копия 2026-12-12):
   ColdPunk/src/transfer/cpa1.h, cpa1_link.c -> tests/dev_v1/transfer/
   (имена переименованы обёрткой tests/dev_v1/dev_v1.c, модем и FEC — текущие).

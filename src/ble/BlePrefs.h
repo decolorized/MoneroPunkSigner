@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: The Feather Wallet Project
 //
 // Настройки Bluetooth-линка (ble_client.md §13): какое радио, команда
-// помощника, быстрая запись. Хранение подключает приложение через
+// помощника, быстрая запись, привязка без кода. Хранение подключает приложение через
 // setBlePrefsStore() (src/utils/BleConfig.cpp), как у звука.
 
 #ifndef FEATHER_MWBLEPREFS_H
@@ -28,6 +28,9 @@ struct BlePrefs {
     //   python3 "C:\tools\ble-courier\cpb1_courier.py" helper --coldpunk "C:\…\ColdPunk"
     QString helperCommand;
     bool    fastWrites = true;     // Write Without Response (только System; ble_link.md §6.6)
+    // Привязка ПК без кода (прошивка 0.3.41, ble_client.md §7.5, §13): предлагать
+    // устройству запомнить ПК и подключаться к привязанным без кода (BlePairing).
+    bool    pairing = true;
 };
 
 BlePrefs blePrefs();
