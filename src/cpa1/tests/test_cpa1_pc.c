@@ -155,6 +155,9 @@ typedef struct {
     int         asked_wrong;     // v2: highest attempt number asked after «Код неверный»
     cpa1_code_res_t last_code;
     int         sealed_before_ok;  // device got protocol-3 messages before the code was right
+    int         calls_answered;  // v6.0: ANSWERs the device sent
+    int         last_prof;       // PC data profile of the last burst (-1: none yet)
+    int         max_step;        // largest profile change between two PC bursts
     int16_t*    xa; int16_t* xb; int16_t* xc;
     size_t      cap;
     void*       dev_work;
@@ -166,7 +169,7 @@ typedef struct {
 static void run_init_dev(run_t* r, cpa1_pc_t* pc, chan_t pd, chan_t dp, bool v1) {
     memset(r, 0, sizeof *r);
     r->pc = pc; r->pd = pd; r->dp = dp; r->device_on = true; r->user_delay = 2; r->v1 = v1;
-    r->type_on = true; r->type_delay = 1; r->last_code = CPA1_CODE_NOT_NOW;
+    r->type_on = true; r->type_delay = 1; r->last_code = CPA1_CODE_NOT_NOW; r->last_prof = -1;
     if (v1) {
         r->dev1 = dev_v1_create(dev_handle);
     } else {
@@ -247,15 +250,35 @@ static int run_turn(run_t* r) {
     if (!n) return -1;
     r->seconds += n / 48000.0;
     r->now_ms += (uint32_t)(n / 48);
+    {
+        cpa1_pc_status_t s0;
+        cpa1_pc_status(r->pc, &s0);
+        if (s0.state != CPA1_PC_CALLING) {                       // §8.1 v6.0: one step per burst
+            if (r->last_prof >= 0) {
+                int d = abs((int)s0.prof_tx - r->last_prof);
+                if (d > r->max_step) r->max_step = d;
+            }
+            r->last_prof = s0.prof_tx;
+        }
+    }
     size_t m = channel(&r->pd, r->xa, n, 2000, 3000, r->xb);
     bool reply = false;
+    size_t ans = 0;                       // v6.0: samples of the ANSWER to a CALL
     if (r->device_on) {
         size_t pos, next;
         if (cpa1_find_burst(r->xb, m, 0, 0.25f, &pos, &next)) {
             static cpa1_rx_t rx;
             rx.blk_data = r->dev_blk;
             cpa1_receive(r->xb, m, pos, dev_masks(r), r->dev_work, &rx);
-            reply = dev_on(r, &rx);
+            if (rx.ok) {
+                reply = dev_on(r, &rx);
+            } else if (!r->v1) {                                 // §6.7: not OFDM, try an R frame
+                cpa1_r_t rr; uint8_t f[CPA1_R_LEN]; float lv;
+                if (cpa1_r_receive(r->xb, m, pos, &rr) && cpa1_dev_on_call(r->dev, &rr, r->now_ms, f, &lv)) {
+                    ans = cpa1_r_burst(f, powf(10.0f, lv / 20.0f), r->xa, r->cap);
+                    r->calls_answered++;
+                }
+            }
         }
         dev_look(r);
     }
@@ -263,7 +286,18 @@ static int run_turn(run_t* r) {
     bool hdr_fail = false;
     cpa1_scan_t sc;
     cpa1_pc_scan_begin(&sc);
-    if (reply) {
+    if (ans) {
+        r->seconds += ans / 48000.0 + 0.15;
+        r->now_ms += (uint32_t)(ans / 48) + 150;
+        size_t c = channel(&r->dp, r->xa, ans, 7200, 4000, r->xc);
+        for (size_t have = 4800;; have += 4800) {
+            if (have > c) have = c;
+            cpa1_scan_res_t res = cpa1_pc_scan(r->pc, &sc, r->xc, have, &got);
+            if (res == CPA1_SCAN_ANSWER) { got = NULL; break; }
+            CHECK(res == CPA1_SCAN_MORE);
+            if (have == c) { got = NULL; break; }
+        }
+    } else if (reply) {
         size_t k = dev_build(r, r->xa, r->cap);
         r->seconds += k / 48000.0 + 0.15;
         r->now_ms += (uint32_t)(k / 48) + 150;
@@ -274,7 +308,7 @@ static int run_turn(run_t* r) {
             cpa1_scan_res_t res = cpa1_pc_scan(r->pc, &sc, r->xc, have, &got);
             if (res == CPA1_SCAN_BURST) break;
             if (res == CPA1_SCAN_HDR_FAIL) { got = NULL; hdr_fail = true; break; }
-            if (have == c) { got = NULL; hdr_fail = !cpa1_pc_scan_waiting(&sc); break; }
+            if (have == c) { got = NULL; hdr_fail = !cpa1_pc_scan_waiting(&sc) || sc.bad > 0; break; }
         }
     } else {
         r->seconds += 1.8; r->now_ms += 1800;
@@ -504,8 +538,8 @@ static void test_session_vectors_v2(void) {
 
 // §10.4: the probe costs no try; the code is asked only then.
 static void test_probe(void) {
-    printf("probe: HELLO v1 -> ABORT(3) -> code -> HELLO v2 on a new link_id\n");
-    cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
+    printf("probe (no call): HELLO v1 -> ABORT(3) -> code -> HELLO v2 on a new link_id\n");
+    cpa1_pc_t* pc = cpa1_pc_create_ex(NULL, 70, "MoneroPunkSigner", 0);
     CHECK(pc != NULL);
     if (!pc) return;
     run_t r;
@@ -659,6 +693,56 @@ static void test_v2_cancel(void) {
     }
 }
 
+// v6.0 (§6.7, §7.1): CALL -> ANSWER -> code -> HELLO v2 at the CALL level, A0/C0.
+static void test_call(void) {
+    printf("call: CALL -> ANSWER -> code -> HELLO v2 at that level, A0/C0, no probe\n");
+    cpa1_pc_t* pc = cpa1_pc_create_call(NULL, 70, "MoneroPunkSigner", 0x01020304u);
+    CHECK(pc != NULL);
+    if (!pc) return;
+    run_t r;
+    chan_t far = {-48.0f, -62.0f};                                 // the first CALLs are not heard
+    run_init(&r, pc, far, far);
+    r.type_on = false;
+    cpa1_pc_status_t st;
+    cpa1_pc_status(pc, &st);
+    CHECK(st.state == CPA1_PC_CALLING && st.call_try == 0 && st.prof_tx == 0 && st.ctrl_tx == 0);
+    CHECK(cpa1_pc_enter_code(pc, "123456") == CPA1_CODE_NOT_NOW);
+    // the CALL frame itself (appendix A.13 layout)
+    size_t n = cpa1_pc_build(pc, r.xa, r.cap);
+    CHECK(n == CPA1_R_BURST_LEN);
+    memset(r.xa + n, 0, 400 * sizeof(int16_t));
+    cpa1_r_t rr;
+    CHECK(cpa1_r_receive(r.xa, n + 400, 0, &rr) && rr.type == CPA1_R_CALL && rr.link_id == 0x01020304u);
+    CHECK(rr.try_no == 0 && rr.level == -36 && rr.b8 == 1 && rr.b9 == 0);
+    cpa1_pc_destroy(pc);
+    pc = cpa1_pc_create_call(NULL, 70, "MoneroPunkSigner", 0x01020304u);
+    r.pc = pc;
+    int w = 0, t = 0;
+    for (; t < 10 && w >= 0 && w != CPA1_PC_WAIT_CODE; ++t) w = run_turn(&r);
+    cpa1_pc_status(pc, &st);
+    CHECK(w == CPA1_PC_WAIT_CODE && st.state == CPA1_PC_NEED_CODE && st.answered && st.hs == 2);
+    CHECK(st.call_try >= 2 && r.calls_answered == 1 && st.call_level > -36.0f);
+    CHECK(st.level_dbfs == st.call_level && st.dev_max_prof == CPA1_MAX_PROFILE);
+    printf("  answered CALL %u at %.0f dBFS, ANSWER SNR %.1f dB, device SNR %.1f dB\n", st.call_try,
+           st.call_level, st.answer_snr, st.call_snr);
+    cpa1_status_t ds = dev_status(&r);
+    CHECK(ds.fails == 0 && ds.code[0]);
+    CHECK(cpa1_pc_enter_code(pc, ds.code) == CPA1_CODE_CHECKING);
+    cpa1_pc_status(pc, &st);
+    CHECK(st.prof_tx == 0 && st.ctrl_tx == 0 && st.level_dbfs == st.call_level);
+    const uint8_t* u;
+    n = cpa1_pc_debug_unsent(pc, &u);
+    CHECK(n >= 5 + 55 && u[0] == 1 && u[5] == 2);                  // HELLO v2, no probe
+    for (int k = 0; k < 20 && st.state != CPA1_PC_READY; ++k) {
+        CHECK(run_turn(&r) >= 0);
+        cpa1_pc_status(pc, &st);
+    }
+    CHECK(st.state == CPA1_PC_READY && st.bursts_rx >= 2);
+    CHECK(r.max_step <= 1);
+    run_free(&r);
+    cpa1_pc_destroy(pc);
+}
+
 static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_fast, bool v1) {
     printf("pc<->dev%s: %s\n", v1 ? " (v1)" : "", label);
     cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "MoneroPunkSigner");
@@ -698,6 +782,11 @@ static void test_exchange(const char* label, chan_t pd, chan_t dp, bool expect_f
            "%u bursts, %u timeouts, %u bad blocks\n", t_conn, t_put, t_get, st.prof_tx, st.ctrl_tx,
            st.prof_rx, st.level_dbfs, st.bursts_tx, st.timeouts, st.blocks_bad);
     CHECK(st.state == CPA1_PC_READY && st.acks_bad_tag == 0 && st.hs == (v1 ? 1 : 2));
+    CHECK(r.max_step <= 1);                                        // §8.1 v6.0: smooth
+    if (v1) CHECK(st.call_fallback && !st.answered && r.calls_answered == 0);
+    else CHECK(st.answered && !st.call_fallback && r.calls_answered >= 1);
+    printf("  call: %u CALL(s), answered at %.0f dBFS, ANSWER SNR %.1f dB, CALL SNR at the device %.1f dB\n",
+           st.call_try, st.call_level, st.answer_snr, st.call_snr);
     if (expect_fast) CHECK(st.prof_tx >= 4);
     // disconnect: CLOSE reaches the device
     cpa1_pc_close(pc, 0);
@@ -729,16 +818,25 @@ static void test_not_heard(void) {
     run_init(&r, pc, c, c);
     r.device_on = false;
     int turns = 0, w = 0;
-    float lv[16];
-    for (; turns < 40 && (w = run_turn(&r)) >= 0; ++turns) {
+    float lv[24], lb[24];
+    for (; turns < 40; ++turns) {
         cpa1_pc_status_t st; cpa1_pc_status(pc, &st);
-        if (turns < 16) lv[turns] = st.level_dbfs;
+        if (turns < 24) lb[turns] = st.level_dbfs;               // level of the burst / CALL
+        if ((w = run_turn(&r)) < 0) break;
+        cpa1_pc_status(pc, &st);
+        if (turns < 24) lv[turns] = st.level_dbfs;
     }
     cpa1_pc_status_t st;
     cpa1_pc_status(pc, &st);
     CHECK(w < 0 && st.state == CPA1_PC_LOST && st.lost_reason == CPA1_PC_LOST_NOT_HEARD && st.hs == 0);
-    // -36 -> -30 -> -24 -> -18 -> -12, then the ladder, never above -12 before the code
-    CHECK(fabsf(lv[0] + 30.0f) < 0.01f && fabsf(lv[3] + 12.0f) < 0.01f && fabsf(lv[8] + 12.0f) < 0.01f);
+    CHECK(st.call_fallback && !st.answered && st.call_try == 7);
+    // 7 CALLs at -36, -30, -24, -18, -12, -12, -12 (§7.1)
+    (void)lb;
+    CHECK(fabsf(lv[0] + 36.0f) < 0.01f && fabsf(lv[3] + 18.0f) < 0.01f && fabsf(lv[5] + 12.0f) < 0.01f);
+    // then the old start: probe at -36 -> -30 -> -24 -> -18 -> -12, then the ladder, never above -12
+    CHECK(fabsf(lv[6] + 36.0f) < 0.01f && fabsf(lv[7] + 30.0f) < 0.01f && fabsf(lv[10] + 12.0f) < 0.01f);
+    CHECK(fabsf(lv[13] + 12.0f) < 0.01f);
+    if (getenv("CPA1_VERBOSE")) for (int i = 0; i < turns && i < 24; ++i) printf("    lv[%d] = %.0f\n", i, lv[i]);
     CHECK(st.prof_tx == 0 && st.ctrl_tx == 0);
     printf("  gave up after %d bursts (%.0f s)\n", turns + 1, r.seconds);
     run_free(&r);
@@ -747,7 +845,7 @@ static void test_not_heard(void) {
 
 static void test_forged_ack(void) {
     printf("pc: a tagged ACK before any keys is dropped (§10.6)\n");
-    cpa1_pc_t* pc = cpa1_pc_create(NULL, 70, "x");
+    cpa1_pc_t* pc = cpa1_pc_create_ex(NULL, 70, "x", 0);
     cpa1_pc_status_t st;
     static cpa1_rx_t rx;
     memset(&rx, 0, sizeof rx);
@@ -763,7 +861,7 @@ static void test_forged_ack(void) {
     cpa1_pc_build(pc, x, cpa1_pc_max_burst());
     cpa1_pc_turn_end(pc, &rx, false);
     cpa1_pc_status(pc, &st);
-    CHECK(st.acks_bad_tag == 1 && st.prof_tx == 2 && st.level_dbfs <= -36.0f + 0.01f);
+    CHECK(st.acks_bad_tag == 1 && st.prof_tx == CPA1_START_DATA && st.level_dbfs <= -36.0f + 0.01f);
     free(x);
     cpa1_pc_destroy(pc);
 }
@@ -882,6 +980,7 @@ int main(void) {
     test_session_vectors_v2();
     test_session_vectors_v1();
     test_probe();
+    test_call();
     test_v2_wrong(1, false);
     test_v2_wrong(2, true);
     test_v2_wrong(3, false);

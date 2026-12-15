@@ -140,10 +140,14 @@ void AudioSettingsWidget::refreshState()
 {
     AudioLink *link = AudioLink::instance();
     switch (link->state()) {
-    case AudioLink::Calling:
-        m_state->setText(tr("Connecting…"));
+    case AudioLink::Calling: {
+        const AudioLink::Stats st = link->stats();
+        m_state->setText(st.callTry > 0 && !st.callFallback
+                             ? tr("Calling the device… (attempt %1 of 7)").arg(st.callTry)
+                             : tr("Connecting…"));
         m_btnConnect->setText(tr("Disconnect"));
         break;
+    }
     case AudioLink::Code:
         m_state->setText(link->stats().codeOk
             ? tr("Code correct: waiting for «Совпадает» on the device.")

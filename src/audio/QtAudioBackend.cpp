@@ -271,8 +271,9 @@ public:
 
     QString describe() const
     {
-        return QStringLiteral("in: %1 (%2), out: %3 (%4)")
-            .arg(m_inDev.description(), fmtName(m_inFmt), m_outDev.description(), fmtName(m_outFmt));
+        return QStringLiteral("in: %1 (%2, buffer %5 ms), out: %3 (%4, buffer %6 ms)")
+            .arg(m_inDev.description(), fmtName(m_inFmt), m_outDev.description(), fmtName(m_outFmt))
+            .arg(m_srcBufMs).arg(m_sinkLatencyMs);
     }
 
     quint64 captured() const
@@ -307,6 +308,12 @@ public:
     {
         if (!m_play || m_outFmt.sampleRate() <= 0)
             return captured();               // не запущено
+        // Ответ устройства не может начаться раньше конца нашей пачки: слушаем
+        // с этого отсчёта. Вход не глушим (раньше писали нули, пока звучит пачка,
+        // + буфер вывода + 50 мс: если драйвер на деле отдаёт звук быстрее, чем
+        // говорит bufferSize(), нули съедали начало ответа). Своё эхо в окне
+        // узнаёт приёмник (флаг направления / CALL) и пропускает.
+        const quint64 listenFrom = captured() + n;
         // 48 кГц int16 -> формат устройства
         std::vector<float> f(n), r;
         for (size_t i = 0; i < n; ++i)
@@ -326,16 +333,15 @@ public:
             for (int c = 0; c < ch; ++c, p += bps)
                 floatToSample(v, p, m_outFmt.sampleFormat());
 
-        m_muted.store(true);
         m_play->load(std::move(bytes));
         while (!m_play->done() && !stopFlag.load())
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        // Пачка отдана драйверу: ждём, пока она отзвучит (буфер устройства), + 50 мс.
+        // Пачка отдана драйверу: ждём, пока она отзвучит (буфер устройства), + 50 мс:
+        // отсюда AudioLink считает T_REPLY.
         const int tail = m_sinkLatencyMs + kMuteTailMs;
         for (int t = 0; t < tail && !stopFlag.load(); t += 5)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        m_muted.store(false);
-        return captured();
+        return listenFrom;
     }
 
     float inputLevel() const { return m_level.load(); }
@@ -350,6 +356,7 @@ private:
         m_source = new QAudioSource(m_inDev, m_inFmt, this);
         m_source->setBufferSize(m_inFmt.bytesForDuration(kBufferMs * 1000));
         m_srcIo = m_source->start();
+        m_srcBufMs = int(m_inFmt.durationForBytes(m_source->bufferSize()) / 1000);
         if (!m_srcIo || m_source->error() != QAudio::NoError) {
             *err = QStringLiteral("cannot open the microphone '%1' (%2)")
                        .arg(m_inDev.description(), fmtName(m_inFmt));
@@ -416,11 +423,15 @@ private:
         m_level.store(20.0f * std::log10(std::max(peak, 1e-5f)));
         m_tmpOut.clear();
         m_inRs.process(m_tmpIn.data(), m_tmpIn.size(), m_tmpOut);
-        const bool muted = m_muted.load();
         std::lock_guard<std::mutex> lk(m_ringMx);
         const size_t size = m_ring.size();
         for (float v : m_tmpOut) {
-            int s = muted ? 0 : int(std::lround(v * 32768.0f));
+            // Треугольный дизеринг +-1 МЗР: в записи не бывает серий точных нулей
+            // (шумодав ОС, тишина виртуального входа). Поиск чирпа прошивки 0.3.42
+            // (cpa1_find_burst) принимает окно из одних нулей рядом со звуком за чирп.
+            m_dither = m_dither * 1664525u + 1013904223u;
+            const float d = float(int((m_dither >> 16) & 0xFF) - int((m_dither >> 24) & 0xFF)) / 255.0f;
+            int s = int(std::lround(v * 32768.0f + d));
             s = std::max(-32768, std::min(s, 32767));
             m_ring[size_t(m_w % size)] = int16_t(s);
             ++m_w;
@@ -442,7 +453,8 @@ private:
     mutable std::mutex m_ringMx;
     std::vector<int16_t> m_ring;
     quint64 m_w = 0;
-    std::atomic_bool m_muted{false};
+    quint32 m_dither = 12345;
+    int m_srcBufMs = 0;
     std::atomic<float> m_level{-100.0f};
 };
 

@@ -16,7 +16,8 @@ int pc_turn(const int16_t* x, size_t n, int* heard) {
     cpa1_scan_t s; cpa1_pc_scan_begin(&s);
     const cpa1_rx_t* rx = NULL;
     cpa1_scan_res_t r = n ? cpa1_pc_scan(P, &s, x, n, &rx) : CPA1_SCAN_MORE;
-    bool hdr_fail = r == CPA1_SCAN_HDR_FAIL || (r == CPA1_SCAN_MORE && !cpa1_pc_scan_waiting(&s));
+    bool hdr_fail = r == CPA1_SCAN_HDR_FAIL || (r == CPA1_SCAN_MORE && (!cpa1_pc_scan_waiting(&s) || s.bad));
+    if (r == CPA1_SCAN_ANSWER) { *heard = 2; return cpa1_pc_turn_end(P, NULL, false); }   // v6.0
     *heard = r == CPA1_SCAN_BURST && rx->ok;
     return cpa1_pc_turn_end(P, r == CPA1_SCAN_BURST ? rx : NULL, hdr_fail);
 }

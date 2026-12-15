@@ -17,17 +17,33 @@ static void* big_alloc(size_t n) {
     void* p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return p ? p : malloc(n);
 }
+// 16-byte aligned (the ESP32-S3 esp-dsp FFT loads 128 bits at a time)
+static void* big_alloc_a16(size_t n) {
+    void* p = heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : heap_caps_aligned_alloc(16, n, MALLOC_CAP_8BIT);
+}
+#include "dsps_fft2r.h"
+#define MW_DSP_FFT 1
 #else
 static void* big_alloc(size_t n) { return malloc(n); }
+static void* big_alloc_a16(size_t n) { return malloc(n); }
 #endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-#define FFT_MAX      8192
-#define DET_N        8192            // detection FFT
-#define DET_HOP      (DET_N - CPA1_CHIRP_UP)
+// Chirp detection runs at half rate (24 kHz): the up-chirp (1.5-9 kHz) fits
+// below 12 kHz, so a 31-tap lowpass + decimation by 2 halves the FFT and
+// the 4096-point FFT is the largest esp-dsp supports (CONFIG_DSP_MAX_FFT_SIZE).
+// The coarse peak is refined at the full rate (+-16 samples) by direct
+// correlation, so the burst start is exact as before.
+#define FFT_MAX      4096
+#define DET_N        4096                        // detection FFT (decimated)
+#define DET_TPL      (CPA1_CHIRP_UP / 2)         // decimated template, 2048
+#define DET_HOP      (DET_N - DET_TPL)           // decimated lags per FFT, 2048
+#define DEC_TAPS     31
+#define DEC_HALF     (DEC_TAPS / 2)
 
 typedef struct { float re, im; } cpx;
 
@@ -36,8 +52,15 @@ static float* s_tws;
 static float* s_up;                  // up-chirp, 4096
 static float* s_down;                // down-chirp, 2048
 static float  s_up_norm, s_down_norm;
-static cpx*   s_up_f;                // conj(FFT_8192(up-chirp))
-static cpx*   s_det;                 // detection work, 8192
+static cpx*   s_up_f;                // conj(FFT_4096(decimated up-chirp))
+static cpx*   s_det;                 // detection work, 4096
+static float* s_det_e;               // window energies of the decimated signal, DET_HOP
+static float  s_dec_h[DEC_TAPS];     // decimation lowpass
+static float  s_up2_norm;            // norm of the decimated up-chirp
+#if MW_DSP_FFT
+static float* s_dsp_w;               // esp-dsp twiddles (FFT_MAX floats)
+static bool   s_dsp_ok;
+#endif
 static float* s_train_sym;           // training OFDM symbol, 1280 samples
 static bool   s_init;
 
@@ -63,6 +86,16 @@ static modem_ws_t* s_ws;
 
 // ---------------------------------------------------------------- FFT
 static void fft(cpx* a, unsigned n) {          // forward, in place, unnormalized
+#if MW_DSP_FFT
+    // same convention as below (e^{-i...}, interleaved re/im); aes3 = the
+    // ESP32-S3 SIMD version, which wants 16-byte aligned data
+    if (s_dsp_ok && n <= (unsigned)dsps_fft_w_table_size) {
+        if (((uintptr_t)a & 15u) == 0) dsps_fft2r_fc32((float*)a, (int)n);
+        else dsps_fft2r_fc32_ansi((float*)a, (int)n);
+        dsps_bit_rev_fc32((float*)a, (int)n);
+        return;
+    }
+#endif
     unsigned j = 0;
     for (unsigned i = 1; i < n; ++i) {
         unsigned bit = n >> 1;
@@ -111,19 +144,32 @@ static void ofdm_symbol(const cpx* spec160, float* out);
 
 bool cpa1_modem_init(void) {
     if (s_init) return true;
-    s_twc = (float*)malloc(sizeof(float) * FFT_MAX / 2);
-    s_tws = (float*)malloc(sizeof(float) * FFT_MAX / 2);
-    s_up = (float*)big_alloc(sizeof(float) * CPA1_CHIRP_UP);
-    s_down = (float*)big_alloc(sizeof(float) * CPA1_CHIRP_DOWN);
-    s_up_f = (cpx*)big_alloc(sizeof(cpx) * DET_N);
-    s_det = (cpx*)big_alloc(sizeof(cpx) * DET_N);
-    s_train_sym = (float*)big_alloc(sizeof(float) * CPA1_NSYM);
-    if (!s_ws) s_ws = (modem_ws_t*)big_alloc(sizeof(modem_ws_t));
-    if (!s_ws || !s_twc || !s_tws || !s_up || !s_down || !s_up_f || !s_det || !s_train_sym) return false;
+    if (!s_twc) s_twc = (float*)big_alloc(sizeof(float) * FFT_MAX / 2);
+    if (!s_tws) s_tws = (float*)big_alloc(sizeof(float) * FFT_MAX / 2);
+    if (!s_up) s_up = (float*)big_alloc(sizeof(float) * CPA1_CHIRP_UP);
+    if (!s_down) s_down = (float*)big_alloc(sizeof(float) * CPA1_CHIRP_DOWN);
+    if (!s_up_f) s_up_f = (cpx*)big_alloc_a16(sizeof(cpx) * DET_N);
+    if (!s_det) s_det = (cpx*)big_alloc_a16(sizeof(cpx) * DET_N);
+    if (!s_det_e) s_det_e = (float*)big_alloc(sizeof(float) * DET_HOP);
+    if (!s_train_sym) s_train_sym = (float*)big_alloc(sizeof(float) * CPA1_NSYM);
+    if (!s_ws) s_ws = (modem_ws_t*)big_alloc_a16(sizeof(modem_ws_t));
+    if (!s_ws || !s_twc || !s_tws || !s_up || !s_down || !s_up_f || !s_det || !s_det_e || !s_train_sym)
+        return false;
     for (unsigned k = 0; k < FFT_MAX / 2; ++k) {
         s_twc[k] = (float)cos(2.0 * M_PI * k / FFT_MAX);
         s_tws[k] = (float)sin(2.0 * M_PI * k / FFT_MAX);
     }
+#if MW_DSP_FFT
+    // own twiddle table, internal RAM when there is plenty (random access),
+    // else PSRAM. If something else already set esp-dsp up with a smaller
+    // table, fft() falls back to the C code for the bigger sizes.
+    if (!s_dsp_w) {
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > 64 * 1024)
+            s_dsp_w = (float*)heap_caps_aligned_alloc(16, sizeof(float) * FFT_MAX, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!s_dsp_w) s_dsp_w = (float*)big_alloc_a16(sizeof(float) * FFT_MAX);
+    }
+    s_dsp_ok = s_dsp_w && dsps_fft2r_init_fc32(s_dsp_w, FFT_MAX) == ESP_OK;
+#endif
     chirp(s_up, 1500.0, 9000.0, CPA1_CHIRP_UP);
     chirp(s_down, 9000.0, 1500.0, CPA1_CHIRP_DOWN);
     double e = 0;
@@ -132,8 +178,30 @@ bool cpa1_modem_init(void) {
     e = 0;
     for (unsigned i = 0; i < CPA1_CHIRP_DOWN; ++i) e += (double)s_down[i] * s_down[i];
     s_down_norm = (float)sqrt(e);
+    // decimation lowpass: windowed sinc, cutoff 12 kHz (passes the 1.5-9 kHz
+    // chirp, what folds into it comes from above 15 kHz, ~50 dB down), DC gain 1
+    {
+        double sum = 0;
+        for (int k = 0; k < DEC_TAPS; ++k) {
+            int m = k - DEC_HALF;
+            double v = !m ? 0.5 : (m & 1) ? sin(M_PI * 0.5 * m) / (M_PI * m) : 0.0;
+            v *= 0.54 - 0.46 * cos(2.0 * M_PI * k / (DEC_TAPS - 1));
+            s_dec_h[k] = (float)v; sum += v;
+        }
+        for (int k = 0; k < DEC_TAPS; ++k) s_dec_h[k] = (float)(s_dec_h[k] / sum);
+    }
     memset(s_up_f, 0, sizeof(cpx) * DET_N);
-    for (unsigned i = 0; i < CPA1_CHIRP_UP; ++i) s_up_f[i].re = s_up[i];
+    e = 0;
+    for (unsigned m = 0; m < DET_TPL; ++m) {
+        float acc = 0;
+        for (int k = 0; k < DEC_TAPS; ++k) {
+            long i = (long)(2 * m) + k - DEC_HALF;
+            if (i >= 0 && i < CPA1_CHIRP_UP) acc += s_dec_h[k] * s_up[i];
+        }
+        s_up_f[m].re = acc;
+        e += (double)acc * acc;
+    }
+    s_up2_norm = (float)sqrt(e);
     fft(s_up_f, DET_N);
     for (unsigned i = 0; i < DET_N; ++i) s_up_f[i].im = -s_up_f[i].im;
     for (unsigned k = 0; k < CPA1_NUSED; ++k) {
@@ -264,21 +332,78 @@ size_t cpa1_tx_burst(const cpa1_tx_t* t, int16_t* out, size_t cap, void* work) {
 // ---------------------------------------------------------------- detection
 #define XS(i) ((float)x[(i)] * (1.0f / 32768.0f))
 
+// One decimated sample (24 kHz) centred on raw sample i; 0 outside [0, n).
+// The lowpass is half-band: every even tap but the centre is 0 and it is
+// symmetric, so the inner part costs 8 multiplies.
+static inline float dec_at(const int16_t* x, size_t n, long i) {
+    float acc;
+    if (i >= DEC_HALF && (size_t)(i + DEC_HALF) < n) {
+        const int16_t* p = x + i;
+        acc = s_dec_h[DEC_HALF] * (float)p[0];
+        for (int m = 1; m <= DEC_HALF; m += 2)
+            acc += s_dec_h[DEC_HALF + m] * (float)((int32_t)p[-m] + p[m]);
+    } else {
+        acc = 0;
+        for (int k = 0; k < DEC_TAPS; ++k) {
+            long j = i + k - DEC_HALF;
+            if (j >= 0 && (size_t)j < n) acc += s_dec_h[k] * (float)x[j];
+        }
+    }
+    return acc * (1.0f / 32768.0f);
+}
+
+// Full-rate normalized correlation with the up-chirp at raw position p.
+static float corr_full(const int16_t* x, size_t p) {
+    float c = 0, e = 0;
+    for (size_t i = 0; i < CPA1_CHIRP_UP; ++i) {
+        float v = XS(p + i);
+        c += v * s_up[i];
+        e += v * v;
+    }
+    return c / (sqrtf(e > 1e-12f ? e : 1e-12f) * s_up_norm);
+}
+
+// The best start within +-REFINE samples of the half-rate peak (the half
+// rate can prefer a strong early echo a few samples off the full-rate peak).
+#define REFINE 16
+static size_t refine(const int16_t* x, size_t n, size_t p, size_t from) {
+    size_t lo = p >= from + REFINE ? p - REFINE : from, best = p;
+    float bc = -2.0f;
+    for (size_t q = lo; q <= p + REFINE && q + CPA1_CHIRP_UP <= n; ++q) {
+        float c = corr_full(x, q);
+        if (c > bc) { bc = c; best = q; }
+    }
+    return best;
+}
+
 bool cpa1_find_burst(const int16_t* x, size_t n, size_t from, float thr,
                      size_t* pos, size_t* next) {
     if (!cpa1_modem_init()) { *next = from; return false; }
     long cand = -1, best = -1;
     float bestc = 0;
+    const float t2 = thr * thr * s_up2_norm * s_up2_norm;
     size_t lag = from;
-    while (lag + CPA1_CHIRP_UP <= n) {
-        size_t nl = n - CPA1_CHIRP_UP + 1 - lag;      // lags available
+    // a lag is usable when the chirp and the lowpass tail are in x
+    while (lag + CPA1_CHIRP_UP + DEC_HALF + 1 <= n) {
+        size_t nl = (n - CPA1_CHIRP_UP - DEC_HALF - 1 - lag) / 2 + 1;   // decimated lags available
         if (nl > DET_HOP) nl = DET_HOP;
-        for (size_t i = 0; i < DET_N; ++i) {
-            s_det[i].re = lag + i < n ? XS(lag + i) : 0.0f;
-            s_det[i].im = 0.0f;
+        const size_t ny = nl + DET_TPL - 1;                             // decimated samples used
+        for (size_t m = 0; m < DET_N; ++m) {
+            s_det[m].re = m < ny ? dec_at(x, n, (long)(lag + 2 * m)) : 0.0f;
+            s_det[m].im = 0.0f;
         }
-        float e = 0;
-        for (size_t i = 0; i < CPA1_CHIRP_UP; ++i) e += s_det[i].re * s_det[i].re;
+        {   // energy of each template-long window
+            float e = 0;
+            for (size_t m = 0; m < DET_TPL; ++m) e += s_det[m].re * s_det[m].re;
+            for (size_t l = 0; l < nl; ++l) {
+                if (l) {
+                    float a = s_det[l - 1].re, b2 = s_det[l - 1 + DET_TPL].re;
+                    e += b2 * b2 - a * a;
+                    if (e < 0) e = 0;
+                }
+                s_det_e[l] = e;
+            }
+        }
         fft(s_det, DET_N);
         for (size_t i = 0; i < DET_N; ++i) {
             float ar = s_det[i].re, ai = s_det[i].im, br = s_up_f[i].re, bi = s_up_f[i].im;
@@ -286,26 +411,22 @@ bool cpa1_find_burst(const int16_t* x, size_t n, size_t from, float thr,
             s_det[i].im = ar * bi + ai * br;
         }
         ifft_unnorm(s_det, DET_N);
-        // re-read the window energy from the samples (s_det now holds the correlation)
         for (size_t l = 0; l < nl; ++l) {
-            if (l) {
-                float a = XS(lag + l - 1), b = XS(lag + l - 1 + CPA1_CHIRP_UP);
-                e += b * b - a * a;
-                if (e < 0) e = 0;
-            }
-            float c = s_det[l].re / (float)DET_N / (sqrtf(e > 1e-12f ? e : 1e-12f) * s_up_norm);
-            size_t p = lag + l;
-            if (cand < 0) {
-                if (c > thr) { cand = (long)p; best = (long)p; bestc = c; }
-            } else if (p < (size_t)cand + CPA1_CHIRP_UP) {
-                if (c > bestc) { bestc = c; best = (long)p; }
-            } else {
-                *pos = (size_t)best;
-                *next = (size_t)best + 2 * CPA1_CHIRP_UP;
+            const size_t p = lag + 2 * l;
+            if (cand >= 0 && p >= (size_t)cand + CPA1_CHIRP_UP) {
+                *pos = refine(x, n, (size_t)best, from);
+                *next = *pos + 2 * CPA1_CHIRP_UP;
                 return true;
             }
+            const float r = s_det[l].re * (1.0f / (float)DET_N);
+            // c = r / (sqrt(e) * norm) > thr, without the division per lag
+            if (r <= 0 || r * r <= t2 * s_det_e[l]) continue;
+            const float e = s_det_e[l] > 1e-12f ? s_det_e[l] : 1e-12f;
+            const float c = r / (sqrtf(e) * s_up2_norm);
+            if (cand < 0) { cand = (long)p; best = (long)p; bestc = c; }
+            else if (c > bestc) { bestc = c; best = (long)p; }
         }
-        lag += nl;
+        lag += 2 * nl;
     }
     if (cand >= 0) { *next = (size_t)cand; return false; }
     *next = lag;
@@ -781,4 +902,177 @@ void cpa1_receive(const int16_t* x, size_t n, size_t start,
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- R frames (§6.7)
+#define R_TONES   16
+#define R_F0      1500.0f
+#define R_DF      375.0f
+#define R_GLIDE   240
+#define R_GUARD   480
+#define R_WIN     (CPA1_R_SYM - R_GUARD)          // 1440 analysed samples per symbol
+#define R_NBITS   (2 * (8 * CPA1_R_LEN + 6))      // 204
+#define R_SEED    0x2B
+
+typedef struct {
+    float   win[R_WIN];                           // Hann
+    float   E[CPA1_R_NSYM * R_TONES];
+    float   llr[R_NBITS];
+    uint8_t bits[R_NBITS];
+    uint8_t wh[R_NBITS];                          // whitening
+    uint64_t vit[256];                           // Viterbi work (cpa1_viterbi_work(12) = 1632 B)
+} r_ws_t;
+static r_ws_t* s_rws;
+
+static bool r_init(void) {
+    if (s_rws) return true;
+    if (!cpa1_modem_init()) return false;
+    s_rws = (r_ws_t*)big_alloc(sizeof(r_ws_t));
+    if (!s_rws) return false;
+    for (unsigned i = 0; i < R_WIN; ++i)                       // numpy.hanning(R_WIN)
+        s_rws->win[i] = (float)(0.5 - 0.5 * cos(2.0 * M_PI * i / (R_WIN - 1)));
+    cpa1_scrambler_bits(R_SEED, s_rws->wh, R_NBITS);
+    return true;
+}
+
+static float r_tone(unsigned k, unsigned s) {
+    return R_F0 + R_DF * (float)k + ((s & 1u) ? R_DF * 0.5f : 0.0f);
+}
+
+void cpa1_r_frame(uint8_t f[CPA1_R_LEN], uint8_t type, uint32_t link_id, uint8_t try_no,
+                  int8_t level, uint8_t b8, uint8_t b9) {
+    f[0] = type; f[1] = CPA1_R_VER;
+    f[2] = (uint8_t)link_id; f[3] = (uint8_t)(link_id >> 8);
+    f[4] = (uint8_t)(link_id >> 16); f[5] = (uint8_t)(link_id >> 24);
+    f[6] = try_no; f[7] = (uint8_t)level; f[8] = b8; f[9] = b9;
+    uint16_t c = cpa1_crc16(f, 10);
+    f[10] = (uint8_t)c; f[11] = (uint8_t)(c >> 8);
+}
+
+size_t cpa1_r_burst(const uint8_t frame[CPA1_R_LEN], float gain, int16_t* out, size_t cap) {
+    if (cap < CPA1_R_BURST_LEN || !r_init()) return 0;
+    uint8_t* c = s_rws->bits;
+    cpa1_conv_encode(frame, CPA1_R_LEN, CPA1_R12, c);
+    uint8_t tones[CPA1_R_NSYM];
+    memset(tones, 0, sizeof tones);
+    for (unsigned i = 0; i < R_NBITS; ++i)
+        tones[i % CPA1_R_NSYM] |= (uint8_t)(((c[i] ^ s_rws->wh[i]) & 1u) << (3 - i / CPA1_R_NSYM));
+    size_t o = 0;
+    for (unsigned i = 0; i < CPA1_CHIRP_UP; ++i) out[o++] = to_i16(s_up[i] * gain);
+    for (unsigned i = 0; i < CPA1_SYNC_GAP; ++i) out[o++] = 0;
+    const float a = 1.41421356f * gain;
+    const double k2pi = 2.0 * M_PI / CPA1_FS;
+    double ph = 0.0;                                   // double: no drift over 2 s
+    float prev = r_tone(tones[0], 0);
+    const unsigned total = CPA1_R_NSYM * CPA1_R_SYM;
+    for (unsigned s = 0; s < CPA1_R_NSYM; ++s) {
+        const float ft = r_tone(tones[s], s);
+        for (unsigned j = 0; j < CPA1_R_SYM; ++j) {
+            const unsigned n = s * CPA1_R_SYM + j;
+            float w = 1.0f;
+            if (n < CPA1_CHIRP_FADE) w = 0.5f - 0.5f * cosf((float)M_PI * n / CPA1_CHIRP_FADE);
+            else if (n >= total - CPA1_CHIRP_FADE) {
+                unsigned r = total - 1 - n;
+                w = 0.5f - 0.5f * cosf((float)M_PI * r / CPA1_CHIRP_FADE);
+            }
+            out[o++] = to_i16(sinf((float)ph) * w * a);
+            const double f = j < R_GLIDE ? prev + (double)(ft - prev) * j / R_GLIDE : (double)ft;
+            ph += k2pi * f;
+            if (ph > 2.0 * M_PI) ph -= 2.0 * M_PI;
+        }
+        prev = ft;
+    }
+    for (unsigned i = 0; i < CPA1_CHIRP_DOWN; ++i) out[o++] = to_i16(s_down[i] * gain);
+    return o;
+}
+
+// Energy of the 16 tones of symbol s in x[a, a + R_WIN) (Hann window), tone
+// phasors by recurrence (no tables).
+static void r_energies(const int16_t* x, size_t a, unsigned s, float* E) {
+    for (unsigned k = 0; k < R_TONES; ++k) {
+        const double w = 2.0 * M_PI * r_tone(k, s) / CPA1_FS;
+        const float cr = (float)cos(w), ci = (float)-sin(w);
+        float pr = 1.0f, pi = 0.0f, sr = 0.0f, si = 0.0f;
+        for (unsigned i = 0; i < R_WIN; ++i) {
+            const float v = XS(a + i) * s_rws->win[i];
+            sr += v * pr; si += v * pi;
+            const float t = pr * cr - pi * ci;
+            pi = pr * ci + pi * cr; pr = t;
+            if ((i & 255u) == 255u) {                    // keep |phasor| = 1
+                const float g = 1.5f - 0.5f * (pr * pr + pi * pi);
+                pr *= g; pi *= g;
+            }
+        }
+        E[k] = sr * sr + si * si;
+    }
+}
+
+static int fcmp_r(const void* a, const void* b) {
+    const float x = *(const float*)a, y = *(const float*)b;
+    return x < y ? -1 : x > y;
+}
+
+bool cpa1_r_receive(const int16_t* x, size_t n, size_t start, cpa1_r_t* out) {
+    memset(out, 0, sizeof *out);
+    if (!r_init()) return false;
+    const size_t s0 = start + CPA1_CHIRP_UP + CPA1_SYNC_GAP;
+    const size_t body = (size_t)CPA1_R_NSYM * CPA1_R_SYM;
+    if (s0 + body + CPA1_CHIRP_DOWN + 200 > n) return false;
+    // drift from the down-chirp (+-200 samples around where it should be)
+    double eps = 0.0;
+    {
+        const long exp_dn = (long)(s0 + body);
+        double bestc = 0.0; long bestd = 0;
+        for (long d = -200; d <= 200; ++d) {
+            const long p = exp_dn + d;
+            if (p < 0) continue;
+            float c = 0.0f, e = 0.0f;
+            for (unsigned i = 0; i < CPA1_CHIRP_DOWN; ++i) {
+                const float v = XS(p + i);
+                c += v * s_down[i]; e += v * v;
+            }
+            const double cn = c / (sqrt(e > 1e-12f ? e : 1e-12f) * s_down_norm);
+            if (cn > bestc) { bestc = cn; bestd = d; }
+        }
+        if (bestc > 0.3) eps = (double)bestd / (double)body;
+    }
+    float* E = s_rws->E;
+    double smax = 0.0, srest = 0.0;
+    for (unsigned s = 0; s < CPA1_R_NSYM; ++s) {
+        const size_t a = s0 + (size_t)lround((double)(s * CPA1_R_SYM + R_GUARD) * (1.0 + eps));
+        float* e = E + s * R_TONES;
+        r_energies(x, a, s, e);
+        float tmp[R_TONES], mx = 0.0f, sum = 0.0f;
+        memcpy(tmp, e, sizeof tmp);
+        qsort(tmp, R_TONES, sizeof(float), fcmp_r);
+        const float med = 0.5f * (tmp[R_TONES / 2 - 1] + tmp[R_TONES / 2]) + 1e-12f;
+        for (unsigned k = 0; k < R_TONES; ++k) { if (e[k] > mx) mx = e[k]; sum += e[k]; }
+        smax += mx; srest += (sum - mx) / (R_TONES - 1);
+        for (unsigned k = 0; k < R_TONES; ++k) e[k] /= med;   // per-symbol noise normalization
+    }
+    for (unsigned i = 0; i < R_NBITS; ++i) {
+        const unsigned s = i % CPA1_R_NSYM, b = 3 - i / CPA1_R_NSYM;
+        const float* e = E + s * R_TONES;
+        float e1 = 0.0f, e0 = 0.0f;
+        for (unsigned k = 0; k < R_TONES; ++k) {
+            if ((k >> b) & 1u) { if (e[k] > e1) e1 = e[k]; }
+            else if (e[k] > e0) e0 = e[k];
+        }
+        float l = e1 - e0;
+        if (l > 30.0f) l = 30.0f;
+        if (l < -30.0f) l = -30.0f;
+        s_rws->llr[i] = s_rws->wh[i] ? -l : l;
+    }
+    uint8_t f[CPA1_R_LEN];
+    const cpa1_prof_t pr = { 1, CPA1_R12, 1 };
+    cpa1_decode_section(s_rws->llr, CPA1_R_LEN, pr, f, s_rws->vit);
+    out->snr = (float)(10.0 * log10(smax / (srest + 1e-12)));
+    const uint16_t c = cpa1_crc16(f, 10);
+    if (f[10] != (uint8_t)c || f[11] != (uint8_t)(c >> 8)) return false;
+    if (f[1] != CPA1_R_VER || (f[0] != CPA1_R_CALL && f[0] != CPA1_R_ANSWER)) return false;
+    out->type = f[0];
+    out->link_id = (uint32_t)f[2] | ((uint32_t)f[3] << 8) | ((uint32_t)f[4] << 16) | ((uint32_t)f[5] << 24);
+    out->try_no = f[6]; out->level = (int8_t)f[7]; out->b8 = f[8]; out->b9 = f[9];
+    out->end = start + (size_t)lround((double)CPA1_R_BURST_LEN * (1.0 + eps));
+    return true;
 }

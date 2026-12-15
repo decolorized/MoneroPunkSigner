@@ -7,6 +7,9 @@
 // «Проверка кода…»; «Код неверный… (попытка N из 3)»; старая прошивка —
 // ввод после REVEAL и «Код верный. Нажмите „Совпадает“»), уровень входа,
 // профиль, ОСШ, громкость, скорость, прогресс «X KB of Y KB», подсказки.
+// v6.0: «Вызываю устройство… (попытка N из 7)» / «Устройство ответило».
+// Отладка: журнал каждой пачки (показать / копировать / папка) и запись
+// звука в WAV по галочке.
 //
 // Линк общий (AudioLink::instance()): диалог можно закрыть, сессия
 // останется; повторное открытие показывает текущее состояние.
@@ -16,7 +19,9 @@
 
 #include <QDialog>
 
+class QCheckBox;
 class QComboBox;
+class QPlainTextEdit;
 class QLabel;
 class QLineEdit;
 class QProgressBar;
@@ -55,6 +60,7 @@ private slots:
     void refresh();
     void onHint(const QString &text);
     void onCodeEntered();
+    void onDebugLine(const QString &line);
 
 private:
     void fillDevices();
@@ -79,6 +85,9 @@ private:
     QProgressBar *m_level = nullptr;
     QProgressBar *m_progress = nullptr;
     QTimer      *m_timer = nullptr;
+    QCheckBox   *m_record = nullptr;     // запись звука для отладки (§14 п. 10)
+    QPushButton *m_logBtn = nullptr;
+    QPlainTextEdit *m_log = nullptr;     // журнал отладки
     QString      m_programName = QStringLiteral("MoneroPunkSigner");
     bool         m_connectAndClose = false;
     bool         m_autoStarted = false;

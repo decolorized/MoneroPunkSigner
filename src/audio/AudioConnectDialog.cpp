@@ -3,15 +3,23 @@
 
 #include "AudioConnectDialog.h"
 
+#include <QApplication>
 #include <QAudioDevice>
+#include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDesktopServices>
+#include <QDir>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMediaDevices>
+#include <QPlainTextEdit>
+#include <QScrollBar>
+#include <QUrl>
 #include <QRegularExpressionValidator>
 #include <QProgressBar>
 #include <QPushButton>
@@ -123,6 +131,55 @@ AudioConnectDialog::AudioConnectDialog(QWidget *parent)
     m_hint->setStyleSheet(QStringLiteral("color: #b9770e;"));
     lay->addWidget(m_hint);
 
+    // ---- отладка (§14 п. 10)
+    auto *dbgRow = new QHBoxLayout();
+    m_record = new QCheckBox(tr("Record sound for debugging (WAV)"), this);
+    m_record->setToolTip(tr("Saves every burst and every listening window of the next connection as WAV "
+                            "files next to the debug log. Contains no secrets after the handshake, "
+                            "but shows that an exchange took place."));
+    m_record->setChecked(AudioLink::instance()->recordAudio());
+    connect(m_record, &QCheckBox::toggled, this, [](bool on) { AudioLink::instance()->setRecordAudio(on); });
+    m_logBtn = new QPushButton(tr("Debug log"), this);
+    m_logBtn->setCheckable(true);
+    auto *copyBtn = new QPushButton(tr("Copy log"), this);
+    auto *dirBtn = new QPushButton(tr("Open folder"), this);
+    dbgRow->addWidget(m_record);
+    dbgRow->addStretch();
+    dbgRow->addWidget(m_logBtn);
+    dbgRow->addWidget(copyBtn);
+    dbgRow->addWidget(dirBtn);
+    lay->addLayout(dbgRow);
+    m_log = new QPlainTextEdit(this);
+    m_log->setReadOnly(true);
+    m_log->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_log->setMaximumBlockCount(3000);
+    QFont lf = m_log->font();
+    lf.setStyleHint(QFont::Monospace);
+    lf.setFamily(QStringLiteral("monospace"));
+    m_log->setFont(lf);
+    m_log->setMinimumHeight(180);
+    m_log->hide();
+    lay->addWidget(m_log, 1);
+    connect(m_logBtn, &QPushButton::toggled, this, [this](bool on) {
+        if (on) {
+            m_log->setPlainText(AudioLink::instance()->debugLog().join(QLatin1Char('\n')));
+            m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
+        }
+        m_log->setVisible(on);
+        adjustSize();
+    });
+    connect(copyBtn, &QPushButton::clicked, this, [] {
+        AudioLink *l = AudioLink::instance();
+        QApplication::clipboard()->setText(QStringLiteral("%1\n%2").arg(l->describe(), l->debugLog().join(QLatin1Char('\n'))));
+    });
+    connect(dirBtn, &QPushButton::clicked, this, [] {
+        AudioLink *l = AudioLink::instance();
+        const QString rec = l->recordingDir();
+        const QString dir = rec.isEmpty() ? l->debugDir() : rec;
+        QDir().mkpath(dir);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+
     auto *buttons = new QDialogButtonBox(this);
     m_btn = buttons->addButton(tr("Connect"), QDialogButtonBox::ActionRole);
     buttons->addButton(QDialogButtonBox::Close);
@@ -139,6 +196,7 @@ AudioConnectDialog::AudioConnectDialog(QWidget *parent)
     connect(link, &AudioLink::stateChanged, this, &AudioConnectDialog::onStateChanged);
     connect(link, &AudioLink::statsChanged, this, &AudioConnectDialog::refresh);
     connect(link, &AudioLink::hint, this, &AudioConnectDialog::onHint);
+    connect(link, &AudioLink::debugLine, this, &AudioConnectDialog::onDebugLine);
     m_timer = new QTimer(this);
     m_timer->setInterval(200);
     connect(m_timer, &QTimer::timeout, this, &AudioConnectDialog::refresh);
@@ -277,12 +335,22 @@ void AudioConnectDialog::onStateChanged(int state)
     m_in->setEnabled(!active);
     m_out->setEnabled(!active);
     m_maxVol->setEnabled(!active);
+    m_record->setEnabled(!active);
     switch (state) {
-    case AudioLink::Calling:
+    case AudioLink::Calling: {
+        // v6.0 (§14 п. 3): «Вызываю устройство… (попытка N из 7)»
+        const AudioLink::Stats s = link->stats();
         m_code->clear();
         m_codeText->clear();
-        m_status->setText(tr("Calling the device…"));
+        if (s.callFallback)
+            m_status->setText(tr("No answer to the call (device firmware before 0.3.42?). "
+                                 "Trying the older start…"));
+        else if (s.callTry > 0)
+            m_status->setText(tr("Calling the device… (attempt %1 of 7)").arg(s.callTry));
+        else
+            m_status->setText(tr("Calling the device…"));
         break;
+    }
     case AudioLink::Code: {
         const AudioLink::Stats s = link->stats();
         if (s.hs == 2) {
@@ -390,7 +458,7 @@ void AudioConnectDialog::refresh()
     AudioLink *link = AudioLink::instance();
     const AudioLink::Stats s = link->stats();
     // текст про код зависит от «Совпадает» на устройстве (devConfirmed)
-    if (s.state == AudioLink::Code || s.state == AudioLink::Checking) {
+    if (s.state == AudioLink::Code || s.state == AudioLink::Checking || s.state == AudioLink::Calling) {
         static thread_local bool inRefresh = false;
         if (!inRefresh) {
             inRefresh = true;
@@ -427,6 +495,17 @@ void AudioConnectDialog::refresh()
 void AudioConnectDialog::onHint(const QString &text)
 {
     m_hint->setText(text);
+}
+
+void AudioConnectDialog::onDebugLine(const QString &line)
+{
+    if (!m_log->isVisible())
+        return;
+    QScrollBar *sb = m_log->verticalScrollBar();
+    const bool atEnd = sb->value() >= sb->maximum() - 2;
+    m_log->appendPlainText(line);
+    if (atEnd)
+        sb->setValue(sb->maximum());
 }
 
 } // namespace MwAudio

@@ -1,5 +1,7 @@
-// CPA1 PC endpoint (ColdPunk tools/docs/audio_link.md §7-§11, v5.0: handshake
-// v2 with PAKE and the v1 probe, §10.4; v1 kept for firmware 0.3.38-0.3.39).
+// CPA1 PC endpoint (ColdPunk tools/docs/audio_link.md §7-§11, v6.0: the
+// "R2-D2" call §6.7/§7.1, start at A0/C0 and one profile step per burst §8.1;
+// handshake v2 with PAKE and the v1 probe, §10.4; v1 kept for firmware
+// 0.3.38-0.3.39).
 // A C port of tools/audio_link/cpa1_proto.py, role "pc" (TxStream, RxStream,
 // Session, Endpoint), with the PC rules of cpa1_courier.py (HELLO_R checks,
 // profile cap from HELLO_R, turn loop, answer search). The stream / ACK /
@@ -61,7 +63,8 @@ typedef struct { uint8_t* p; uint32_t n; } msg_t;
 
 typedef enum { SS_WAIT_HELLO_R, SS_WAIT_CONFIRM, SS_CONFIRMED, SS_ABORTED, SS_CLOSED,
                SS_NEED_CODE,   // v2: waiting for the user's code, nothing on the air
-               SS_ABORT9       // v2: wrong tag_dev, ABORT(9) being delivered (§10.4)
+               SS_ABORT9,      // v2: wrong tag_dev, ABORT(9) being delivered (§10.4)
+               SS_CALLING      // v6.0: CALL frames, waiting for the ANSWER (§7.1)
 } sstate_t;
 // SS_CONFIRMED = the device's CONFIRMED is open (wire rules: ACK tags, plain
 // records ignored). Protocol 3 may run only when the code is right too
@@ -135,6 +138,14 @@ struct cpa1_pc {
     bool     code_ok, code_failed;    // v4.4: the code typed on the PC
     uint8_t  code_bad;                // wrong codes in a row
     uint8_t  dev_max;
+    // ---- the "R2-D2" call (v6.0, §6.7, §7.1)
+    unsigned call_try;                // CALL on the air, 0..R_TRIES-1
+    bool     called;                  // at least one CALL was built
+    bool     r_have;                  // the scan found the ANSWER
+    cpa1_r_t r_ans;
+    bool     answered, call_fallback;
+    float    call_level, answer_snr, call_snr;
+    float    turn_peak;
     // ---- protocol 3 queues
     msg_t    outq[OUTQ_MAX];          // waiting for CONFIRMED
     unsigned noutq;
@@ -669,20 +680,18 @@ static void recommend(cpa1_pc_t* p, const cpa1_rx_t* r) {
     int cur = r->data_prof, nb = r->nblk, bad = (int)r->blocks_bad;
     int rec;
     if (p->hold) p->hold--;
-    if (nb && bad * 4 >= nb) {
-        rec = best < cur - 2 ? best : cur - 2; if (rec < 0) rec = 0;
-        p->clean = 0; p->hold = 10;
-    } else if (nb && bad * 10 >= nb) {
-        rec = best < cur - 1 ? best : cur - 1; if (rec < 0) rec = 0;
+    // v6.0 (§8.1, owner 2026-12-15): smooth, one profile step per burst up or down
+    if (nb && bad * 10 >= nb) {
+        rec = cur > 0 ? cur - 1 : 0;
         p->clean = 0; p->hold = 10;
     } else {
         if (nb) p->clean++;
         rec = cur;
-        if (best > cur && p->clean >= 1) { rec = best < cur + 2 ? best : cur + 2; p->clean = 0; }
+        if (best > cur && p->clean >= 1) { rec = cur + 1; p->clean = 0; }
         else if (best <= cur && p->clean >= 3 && p->hold == 0 && cur < CPA1_MAX_PROFILE && snr >= TH[cur + 1] - 2.0f) {
             rec = cur + 1; p->clean = 0;
         }
-        if (best < cur - 1) rec = best + 1;
+        if (best < cur - 1) rec = cur - 1;           // the measure collapsed: one step down
     }
     p->peer_rec = (uint8_t)(rec > CPA1_MAX_PROFILE ? CPA1_MAX_PROFILE : rec);
     // mask: data carriers far below the median (training estimate and header EVM)
@@ -794,16 +803,22 @@ static bool on_ack(cpa1_pc_t* p, const uint8_t* ack, const uint8_t* hdr) {
     if (p->sent_any && ack_seq != (uint16_t)(p->seq - 1)) p->miss++;
     else p->miss = 0;
     uint8_t lim = tagged ? CPA1_MAX_PROFILE : 3;          // §10.6 limits before the session
-    uint8_t dp = rec < lim ? rec : lim;
+    // §8.1 v6.0: one profile step per ACK towards the recommendation
+    const int cur = p->data_prof;
+    int dp = rec;
+    if (dp > cur + 1) dp = cur + 1;
+    if (dp < cur - 1) dp = cur - 1;
+    if (dp > lim) dp = lim;
     if (dp > CPA1_MAX_PROFILE) dp = CPA1_MAX_PROFILE;
-    p->data_prof = dp;
+    if (heard_bad && dp > cur) dp = cur;                   // never faster while the device cannot decode
+    p->data_prof = (uint8_t)(dp < 0 ? 0 : dp);
     float vmax = vmax_of(p, tagged);
     if (heard_bad && !tagged) {
         // handshake (§8.4): louder up to the limit first, then one rung of A2/C1 -> A1/C1 -> A0/C0
         if (p->level < vmax) { if (!p->miss) p->miss = 1; }
         else rung_down(p);
     } else if (heard_bad) {
-        p->data_prof = p->data_prof >= 2 ? p->data_prof - 2 : 0;
+        p->data_prof = cur > 0 ? (uint8_t)(cur - 1) : 0;
         if (p->ctrl_prof) p->ctrl_prof--;
     } else if (p->ctrl_prof < 2 && rec >= 3) {
         p->ctrl_prof++;                                     // §6.3: one step up per accepted ACK
@@ -835,7 +850,7 @@ static void on_timeout(cpa1_pc_t* p) {
     if (!confirmed) {
         if (at_max) rung_down(p);
     } else if (p->consec_to >= CPA1_PC_N_RETRY_DOWN) {
-        p->data_prof = p->data_prof >= 2 ? p->data_prof - 2 : 0;
+        if (p->data_prof) p->data_prof--;                   // v6.0: one step
         if (p->ctrl_prof) p->ctrl_prof--;
         p->consec_to = 0;
     }
@@ -862,7 +877,7 @@ static bool on_burst(cpa1_pc_t* p, const cpa1_rx_t* r) {
         p->heard_bad = 1;
         if (p->ss == SS_CONFIRMED) {
             if (p->ctrl_prof) p->ctrl_prof--;
-            p->data_prof = p->data_prof >= 2 ? p->data_prof - 2 : 0;
+            if (p->data_prof) p->data_prof--;               // v6.0: one step
         }
     }
     for (unsigned i = 0; i < r->nblocks_ok; ++i) rx_put(p, r->blk_idx[i], r->blk_data[i], r->blk_len[i]);
@@ -875,10 +890,10 @@ static bool on_burst(cpa1_pc_t* p, const cpa1_rx_t* r) {
 // ------------------------------------------------------------------ public
 static void link_init(cpa1_pc_t* p, uint32_t link_id) {
     p->link_id = link_id;
-    p->data_prof = 2; p->ctrl_prof = 1;
+    p->data_prof = CPA1_START_DATA; p->ctrl_prof = CPA1_START_CTRL;   // v6.0: A0/C0
     p->level = CPA1_V_START;
     p->ack_seq = 0xFFFF;
-    p->peer_rec = 2; p->max_data_s = 8.0f;
+    p->peer_rec = CPA1_START_DATA; p->max_data_s = 8.0f;
     p->next_mask_id = 1;
     p->hs_cap = CPA1_MAX_PROFILE;
     p->dev_max = CPA1_MAX_PROFILE;
@@ -1053,8 +1068,26 @@ cpa1_pc_t* cpa1_pc_create_v2(const cpa1_pc_port_t* port, unsigned max_vol_pct, c
     return p;
 }
 
+// v6.0 (§7.1): level of CALL number k, -36, -30 ... up to V_MAX_PRE.
+static float r_level(const cpa1_pc_t* p, unsigned k) {
+    float vmax = p->max_level < CPA1_V_MAX_PRE ? p->max_level : CPA1_V_MAX_PRE;
+    float lv = CPA1_V_START + CPA1_V_STEP * (float)k;
+    return lv < vmax ? lv : vmax;
+}
+
+cpa1_pc_t* cpa1_pc_create_call(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
+                               uint32_t link_id) {
+    cpa1_pc_t* p = pc_alloc(port, max_vol_pct, name);
+    if (!p) return NULL;
+    if (!first_link_id(p, &link_id)) { cpa1_pc_destroy(p); return NULL; }
+    p->ss = SS_CALLING;
+    p->call_try = 0;
+    p->level = r_level(p, 0);
+    return p;
+}
+
 cpa1_pc_t* cpa1_pc_create(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name) {
-    return cpa1_pc_create_ex(port, max_vol_pct, name, 0);
+    return cpa1_pc_create_call(port, max_vol_pct, name, 0);
 }
 
 void cpa1_pc_destroy(cpa1_pc_t* p) {
@@ -1105,7 +1138,7 @@ size_t cpa1_pc_recv(cpa1_pc_t* p, uint8_t* out, size_t cap) {
 }
 
 cpa1_code_res_t cpa1_pc_enter_code(cpa1_pc_t* p, const char* typed) {
-    if (p->lost) return CPA1_CODE_NOT_NOW;
+    if (p->lost || p->ss == SS_CALLING) return CPA1_CODE_NOT_NOW;
     char d[MW_PAKE_CODE_LEN + 1];
     if (p->ss == SS_NEED_CODE) {
         // v2 (§10.4): anything but 6 digits - ask again, send nothing
@@ -1160,7 +1193,7 @@ void cpa1_pc_close(cpa1_pc_t* p, uint8_t reason) {
         // ABORT(9) is queued already: one more burst carries it, no other record
         p->ss = SS_ABORTED; p->abort_reason = reason;
         p->end_out = tx_has_data(p) ? 1 : 0;
-    } else if (p->ss == SS_NEED_CODE) {
+    } else if (p->ss == SS_NEED_CODE || p->ss == SS_CALLING) {
         p->ss = SS_ABORTED; p->abort_reason = reason;   // no session on the device: nothing to send
     }
 }
@@ -1168,12 +1201,26 @@ void cpa1_pc_close(cpa1_pc_t* p, uint8_t reason) {
 const uint8_t* const* cpa1_pc_rx_masks(const cpa1_pc_t* p) { return p->rx_mask_ptr; }
 
 size_t cpa1_pc_max_burst(void) {
-    // worst case: A0/C0 with an 8 s data section
-    return cpa1_burst_len(0, 0, 0, CPA1_NDATA) + (CPA1_RX_MAX_DATA_SYMS + 2) * CPA1_NSYM;
+    // worst case: A0/C0 with an 8 s data section (an R burst is shorter)
+    size_t n = cpa1_burst_len(0, 0, 0, CPA1_NDATA) + (CPA1_RX_MAX_DATA_SYMS + 2) * CPA1_NSYM;
+    return n > CPA1_R_BURST_LEN ? n : CPA1_R_BURST_LEN;
+}
+
+// v6.0 (§6.7, §7.1): CALL number call_try at its level; b8 bit 0 = "A0/C0 start,
+// smooth rate" (this PC).
+static size_t build_call(cpa1_pc_t* p, int16_t* out, size_t cap) {
+    uint8_t f[CPA1_R_LEN];
+    p->level = r_level(p, p->call_try);
+    cpa1_r_frame(f, CPA1_R_CALL, p->link_id, (uint8_t)p->call_try, (int8_t)lrintf(p->level), 1, 0);
+    size_t got = cpa1_r_burst(f, powf(10.0f, p->level / 20.0f), out, cap);
+    p->called = true;
+    p->bursts_tx++;
+    return got;
 }
 
 size_t cpa1_pc_build(cpa1_pc_t* p, int16_t* out, size_t cap) {
     if (p->lost || p->ss == SS_NEED_CODE) return 0;
+    if (p->ss == SS_CALLING) return build_call(p, out, cap);
     if (PC_READY(p) && p->noutq) flush_outq(p);
     cpa1_prof_t pr = cpa1_data_prof[p->data_prof];
     const uint8_t* mask = p->tx_mask_id ? p->tx_masks[p->tx_mask_id] : NULL;
@@ -1214,8 +1261,22 @@ size_t cpa1_pc_build(cpa1_pc_t* p, int16_t* out, size_t cap) {
 
 void cpa1_pc_scan_begin(cpa1_scan_t* s) { memset(s, 0, sizeof *s); }
 
-cpa1_scan_res_t cpa1_pc_scan(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, size_t n,
-                             const cpa1_rx_t** rx) {
+static void scan_peak(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, size_t n) {
+    int m = 0;
+    for (size_t i = s->seen; i < n; ++i) {
+        int v = x[i] < 0 ? -(int)x[i] : x[i];
+        if (v > m) m = v;
+    }
+    if (s->seen < n) {
+        float db = m ? 20.0f * log10f((float)m / 32768.0f) : -120.0f;
+        if (!s->seen || db > s->peak_dbfs) s->peak_dbfs = db;
+        s->seen = n;
+    }
+    p->turn_peak = s->peak_dbfs;
+}
+
+// v6.0: the CALL phase listens for an R frame (§6.7) only.
+static cpa1_scan_res_t scan_call(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, size_t n) {
     for (;;) {
         if (!s->found) {
             size_t pos = 0, next = s->search;
@@ -1224,29 +1285,110 @@ cpa1_scan_res_t cpa1_pc_scan(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, siz
                 s->search = next;
                 return CPA1_SCAN_MORE;
             }
-            s->found = true; s->pos = pos; s->need = 0;
+            s->found = true; s->pos = pos; s->need = CPA1_R_BURST_LEN + 400; s->chirps++;
+        }
+        if (n < s->pos + s->need) return CPA1_SCAN_MORE;
+        cpa1_r_t r;
+        bool ok = cpa1_r_receive(x, n, s->pos, &r);
+        s->r_snr = r.snr;
+        if (ok && r.type == CPA1_R_ANSWER && r.link_id == p->link_id) {
+            p->r_ans = r;
+            p->r_have = true;
+            return CPA1_SCAN_ANSWER;
+        }
+        if (ok && r.type == CPA1_R_CALL) s->echoes++;      // my own CALL heard back
+        else if (ok) p->foreign++;                         // an ANSWER to another PC
+        else s->bad++;
+        s->search = ok && r.end > s->pos ? r.end : s->pos + CPA1_CHIRP_UP;
+        s->found = false;
+    }
+}
+
+cpa1_scan_res_t cpa1_pc_scan(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, size_t n,
+                             const cpa1_rx_t** rx) {
+    scan_peak(p, s, x, n);
+    if (p->ss == SS_CALLING) { *rx = NULL; return scan_call(p, s, x, n); }
+    for (;;) {
+        if (!s->found) {
+            size_t pos = 0, next = s->search;
+            if (s->search >= n) return CPA1_SCAN_MORE;
+            if (!cpa1_find_burst(x, n, s->search, 0.25f, &pos, &next)) {
+                s->search = next;
+                return CPA1_SCAN_MORE;
+            }
+            s->found = true; s->pos = pos; s->need = 0; s->chirps++;
         }
         if (!s->need) {
             if (n < s->pos + cpa1_rx_header_need()) return CPA1_SCAN_MORE;
             size_t len = cpa1_rx_peek_len(x, n, s->pos, cpa1_pc_rx_masks(p), p->rx_work);
-            if (!len) return CPA1_SCAN_HDR_FAIL;
+            if (!len) {
+                // Not an OFDM header: a false chirp (a clap, noise, digital silence next to
+                // sound), an R frame (my CALL echo) or a burst too weak to read. Keep looking
+                // while the caller's T_REPLY runs instead of giving up the turn here; the
+                // caller says "heard but not decoded" when the window ends with s->bad > 0.
+                s->bad++;
+                s->search = s->pos + CPA1_CHIRP_UP / 2;
+                s->found = false;
+                continue;
+            }
             s->need = len + 1500;
         }
         if (n < s->pos + s->need) return CPA1_SCAN_MORE;
         cpa1_receive(x, n, s->pos, cpa1_pc_rx_masks(p), p->rx_work, &p->rx);
         if (p->rx.ok && !(p->rx.flags & CPA1_F_DEV)) {       // our own echo: keep searching
+            s->echoes++;
             s->search = p->rx.end > s->pos ? p->rx.end : s->pos + CPA1_CHIRP_UP;
             s->found = false; s->need = 0;
             continue;
         }
+        if (!p->rx.ok) s->bad++;
         *rx = &p->rx;
         return CPA1_SCAN_BURST;
     }
 }
 
+float cpa1_pc_chirp_peak(const int16_t* x, size_t n) {
+    static const float thr[] = {0.25f, 0.18f, 0.12f, 0.08f, 0.05f};
+    for (unsigned i = 0; i < sizeof thr / sizeof thr[0]; ++i) {
+        size_t pos, next;
+        if (n > CPA1_CHIRP_UP && cpa1_find_burst(x, n, 0, thr[i], &pos, &next)) return thr[i];
+    }
+    return 0.0f;
+}
+
+// v6.0 (§7.1): end of a CALL turn.
+static int call_turn_end(cpa1_pc_t* p) {
+    if (p->r_have) {
+        // ANSWER heard: the device hears me at this level. Code next, HELLO v2 at this
+        // level and A0/C0 (no probe: firmware 0.3.42+ does handshake v2).
+        p->r_have = false;
+        p->answered = true;
+        p->bursts_rx++;
+        p->call_level = r_level(p, p->r_ans.try_no);
+        p->level = p->call_level;
+        p->answer_snr = p->r_ans.snr;
+        p->call_snr = (float)(int8_t)p->r_ans.b8 / 2.0f;
+        p->dev_max = p->r_ans.b9 > CPA1_MAX_PROFILE ? CPA1_MAX_PROFILE : p->r_ans.b9;
+        p->hs_dev = 2;
+        p->ss = SS_NEED_CODE;
+        return CPA1_PC_WAIT_CODE;
+    }
+    p->timeouts++;
+    if (++p->call_try < CPA1_PC_R_TRIES) return 0;
+    // 7 CALLs without an ANSWER: firmware before 0.3.42 (or not heard). The old start:
+    // probe HELLO v1 with the quiet start of §8.4 (same link_id, §7.1 allows it).
+    p->call_fallback = true;
+    p->level = CPA1_V_START;
+    p->ss = SS_WAIT_HELLO_R;
+    if (!start_v1(p)) { p->ss = SS_ABORTED; p->abort_reason = 6; p->lost = true;
+                        p->lost_reason = CPA1_PC_LOST_SESSION; return -1; }
+    return 0;
+}
+
 int cpa1_pc_turn_end(cpa1_pc_t* p, const cpa1_rx_t* rx, bool hdr_fail) {
     if (p->lost) return -1;
     if (p->ss == SS_NEED_CODE) return CPA1_PC_WAIT_CODE;
+    if (p->ss == SS_CALLING) return call_turn_end(p);
     bool ok;
     if (rx) {
         ok = on_burst(p, rx);
@@ -1318,6 +1460,7 @@ void cpa1_pc_status(const cpa1_pc_t* p, cpa1_pc_status_t* st) {
     case SS_CONFIRMED:    st->state = p->code_ok ? CPA1_PC_READY : CPA1_PC_SAS; break;
     case SS_NEED_CODE:    st->state = CPA1_PC_NEED_CODE; break;
     case SS_ABORT9:       st->state = CPA1_PC_HELLO; break;   // code_wrong: «Код неверный», telling the device
+    case SS_CALLING:      st->state = CPA1_PC_CALLING; break;
     case SS_ABORTED:      st->state = CPA1_PC_ABORTED; break;
     default:              st->state = CPA1_PC_CLOSED; break;
     }
@@ -1355,6 +1498,13 @@ void cpa1_pc_status(const cpa1_pc_t* p, cpa1_pc_status_t* st) {
     st->dev_confirmed = p->ss == SS_CONFIRMED || (p->ss == SS_CLOSED && p->closing);
     st->code_failed = p->code_failed;
     st->code_tries_left = (uint8_t)(p->code_bad >= CPA1_PC_CODE_TRIES ? 0 : CPA1_PC_CODE_TRIES - p->code_bad);
+    st->call_try = (uint8_t)(p->called ? (p->call_try < CPA1_PC_R_TRIES ? p->call_try + 1 : CPA1_PC_R_TRIES) : 0);
+    st->answered = p->answered;
+    st->call_fallback = p->call_fallback;
+    st->call_level = p->call_level;
+    st->answer_snr = p->answer_snr;
+    st->call_snr = p->call_snr;
+    st->turn_peak_dbfs = p->turn_peak;
 }
 
 size_t cpa1_pc_debug_unsent(const cpa1_pc_t* p, const uint8_t** data) {

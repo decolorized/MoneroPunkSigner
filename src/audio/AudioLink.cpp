@@ -7,7 +7,12 @@
 
 #include <QDateTime>
 #include <QDebug>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <QSysInfo>
 
 #include <climits>
 #include <vector>
@@ -35,9 +40,30 @@ QString abortText(quint8 reason)
     case 6: return QStringLiteral("cipher check failed: noise or tampering, connect again");
     case 7: return QStringLiteral("bad record or order");
     case 9: return QStringLiteral("the code is wrong");
+    case 10: return QStringLiteral("the device does not know this PC (pairing)");
     default: return QStringLiteral("reason %1").arg(reason);
     }
 }
+
+constexpr int kLogKeep = 3000;              // строк журнала в памяти
+constexpr qint64 kLogFileMax = 4 << 20;     // файл журнала: больше — в .old
+
+const char *stateName(int s)
+{
+    switch (s) {
+    case CPA1_PC_HELLO: return "HELLO";
+    case CPA1_PC_SAS: return "SAS(v1)";
+    case CPA1_PC_READY: return "READY";
+    case CPA1_PC_ABORTED: return "ABORTED";
+    case CPA1_PC_CLOSED: return "CLOSED";
+    case CPA1_PC_LOST: return "LOST";
+    case CPA1_PC_NEED_CODE: return "NEED_CODE";
+    case CPA1_PC_CALLING: return "CALLING";
+    default: return "?";
+    }
+}
+
+QString dbs(float v) { return QString::number(double(v), 'f', 1); }
 
 } // namespace
 
@@ -82,6 +108,32 @@ bool AudioLink::connectLink(std::unique_ptr<AudioBackend> backend, int maxVolume
         m_hintsShown.clear();
     }
     m_backend = std::move(backend);
+    {
+        const QString dir = debugDir();
+        QDir().mkpath(dir);
+        const QString path = debugLogPath();
+        QFileInfo fi(path);
+        if (fi.exists() && fi.size() > kLogFileMax) {
+            QFile::remove(path + QStringLiteral(".old"));
+            QFile::rename(path, path + QStringLiteral(".old"));
+        }
+        QString rec;
+        if (m_record.load()) {
+            rec = QDir(dir).filePath(QStringLiteral("coldpunk_audio_%1")
+                                         .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss"))));
+            if (!QDir().mkpath(rec))
+                rec.clear();
+        }
+        std::lock_guard<std::mutex> lk(m_mx);
+        m_recDir = rec;
+        m_log.clear();
+        m_turnNo = 0;
+    }
+    log(QStringLiteral("==== connect: %1, max volume %2 %, Qt %3, %4")
+            .arg(programName).arg(maxVolumePct).arg(QString::fromLatin1(qVersion()), QSysInfo::prettyProductName()));
+    log(QStringLiteral("audio: %1").arg(m_backend->describe()));
+    if (!recordingDir().isEmpty())
+        log(QStringLiteral("recording WAV files to %1").arg(recordingDir()));
     m_stop.store(false);
     m_outstanding.store(0);
     m_busy.store(false);
@@ -116,6 +168,61 @@ QString AudioLink::lastError() const { std::lock_guard<std::mutex> lk(m_mx); ret
 QString AudioLink::describe() const { std::lock_guard<std::mutex> lk(m_mx); return m_describe; }
 AudioLink::Stats AudioLink::stats() const { std::lock_guard<std::mutex> lk(m_mx); return m_stats; }
 qint64 AudioLink::msSinceActivity() const { return nowMs() - m_lastActivity.load(); }
+
+void AudioLink::setDebugDir(const QString &dir) { std::lock_guard<std::mutex> lk(m_mx); m_debugDir = dir; }
+
+QString AudioLink::debugDir() const
+{
+    std::lock_guard<std::mutex> lk(m_mx);
+    if (!m_debugDir.isEmpty())
+        return m_debugDir;
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+}
+
+QString AudioLink::recordingDir() const { std::lock_guard<std::mutex> lk(m_mx); return m_recDir; }
+QStringList AudioLink::debugLog() const { std::lock_guard<std::mutex> lk(m_mx); return m_log; }
+QString AudioLink::debugLogPath() const { return QDir(debugDir()).filePath(QStringLiteral("coldpunk_audio.log")); }
+
+void AudioLink::log(const QString &text)
+{
+    const QString line = QStringLiteral("%1 %2").arg(QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss.zzz")), text);
+    {
+        std::lock_guard<std::mutex> lk(m_mx);
+        m_log.append(line);
+        while (m_log.size() > kLogKeep)
+            m_log.removeFirst();
+    }
+    const QString path = debugLogPath();
+    if (!path.isEmpty()) {
+        QFile f(path);
+        if (f.open(QIODevice::Append | QIODevice::Text))
+            f.write((line + QLatin1Char('\n')).toUtf8());
+    }
+    emit debugLine(line);
+}
+
+// 48 кГц моно 16 бит, PCM WAV.
+void AudioLink::saveWav(const QString &name, const int16_t *x, size_t n)
+{
+    QString dir;
+    {
+        std::lock_guard<std::mutex> lk(m_mx);
+        dir = m_recDir;
+    }
+    if (dir.isEmpty() || !x)
+        return;
+    QFile f(QDir(dir).filePath(name));
+    if (!f.open(QIODevice::WriteOnly))
+        return;
+    auto u32 = [&](quint32 v) { char b[4] = {char(v), char(v >> 8), char(v >> 16), char(v >> 24)}; f.write(b, 4); };
+    auto u16 = [&](quint16 v) { char b[2] = {char(v), char(v >> 8)}; f.write(b, 2); };
+    const quint32 bytes = quint32(n * 2);
+    f.write("RIFF", 4); u32(36 + bytes); f.write("WAVE", 4);
+    f.write("fmt ", 4); u32(16); u16(1); u16(1); u32(kSampleRate); u32(kSampleRate * 2); u16(2); u16(16);
+    f.write("data", 4); u32(bytes);
+    for (size_t i = 0; i < n; ++i)
+        u16(quint16(x[i]));
+}
 
 bool AudioLink::sendMessage(const QByteArray &msg)
 {
@@ -181,6 +288,8 @@ AudioLink::CodeResult AudioLink::enterCode(const QString &typed, int *triesLeft)
         m_stats.code = m_code;
         code = m_code;
     }
+    static const char *res[] = {"ok", "wrong", "failed (3 wrong)", "not 6 digits", "not asked now", "checking"};
+    log(QStringLiteral("code typed: %1").arg(QLatin1String(unsigned(r) < 6 ? res[r] : "?")));
     if (r == CPA1_CODE_CHECKING)
         setState(Checking);
     m_kick.store(true);
@@ -205,6 +314,7 @@ void AudioLink::setState(State s)
 
 void AudioLink::fail(const QString &why)
 {
+    log(QStringLiteral("==== link lost: %1").arg(why));
     {
         std::lock_guard<std::mutex> lk(m_mx);
         m_error = why;
@@ -221,6 +331,7 @@ void AudioLink::emitHint(const QString &text)
             return;
         m_hintsShown.insert(text);
     }
+    log(QStringLiteral("hint: %1").arg(text));
     emit hint(text);
 }
 
@@ -243,12 +354,33 @@ int AudioLink::turn(cpa1_pc_t *pc, std::unique_lock<std::mutex> &pcl, std::vecto
     *answered = false;
     *hdrFailOut = false;
     *lastBurst = false;
+    cpa1_pc_status_t bs;
     pcl.lock();
+    cpa1_pc_status(pc, &bs);
+    const bool call = bs.state == CPA1_PC_CALLING;
     const size_t n = cpa1_pc_build(pc, burst.data(), burst.size());
+    cpa1_pc_status(pc, &bs);
     pcl.unlock();
     if (!n)
         return INT_MIN;
+    const int no = ++m_turnNo;
+    const QString tag = QStringLiteral("%1").arg(no, 3, 10, QLatin1Char('0'));
+    if (call)
+        log(QStringLiteral("#%1 -> CALL %2 of %3 at %4 dBFS, %5 s, link %6")
+                .arg(no).arg(bs.call_try).arg(CPA1_PC_R_TRIES).arg(dbs(bs.level_dbfs))
+                .arg(double(n) / kSampleRate, 0, 'f', 2).arg(bs.link_id, 8, 16, QLatin1Char('0')));
+    else
+        log(QStringLiteral("#%1 -> burst A%2/C%3 at %4 dBFS, %5 s, %6, hs %7, link %8")
+                .arg(no).arg(bs.prof_tx).arg(bs.ctrl_tx).arg(dbs(bs.level_dbfs))
+                .arg(double(n) / kSampleRate, 0, 'f', 2).arg(QLatin1String(stateName(bs.state))).arg(bs.hs)
+                .arg(bs.link_id, 8, 16, QLatin1Char('0')));
+    if (m_record.load())
+        saveWav(tag + QStringLiteral("_tx.wav"), burst.data(), n);
+    QElapsedTimer pt;
+    pt.start();
+    const quint64 capAtPlay = m_backend->captured();
     const quint64 from = m_backend->play(burst.data(), n, stop);
+    const qint64 playMs = pt.elapsed();
     if (stop.load())
         return INT_MIN;
     {
@@ -258,6 +390,7 @@ int AudioLink::turn(cpa1_pc_t *pc, std::unique_lock<std::mutex> &pcl, std::vecto
         cpa1_pc_status(pc, &fs);
         pcl.unlock();
         if (fs.last_burst) {
+            log(QStringLiteral("   (last burst: our ABORT / CLOSE, no answer expected)"));
             *lastBurst = true;
             return -1;
         }
@@ -266,7 +399,7 @@ int AudioLink::turn(cpa1_pc_t *pc, std::unique_lock<std::mutex> &pcl, std::vecto
     cpa1_scan_t sc;
     cpa1_pc_scan_begin(&sc);
     const cpa1_rx_t *rx = nullptr;
-    bool hdrFail = false;
+    bool hdrFail = false, gotAnswer = false, overflow = false;
     QElapsedTimer t;
     t.start();
     for (;;) {
@@ -275,12 +408,14 @@ int AudioLink::turn(cpa1_pc_t *pc, std::unique_lock<std::mutex> &pcl, std::vecto
             return INT_MIN;
         const quint64 base = m_backend->read(from, cap);
         if (base != from) {         // кольцо переполнено (не должно случаться)
+            overflow = true;
             hdrFail = true;
             break;
         }
         pcl.lock();
         const cpa1_scan_res_t r = cpa1_pc_scan(pc, &sc, cap.data(), cap.size(), &rx);
         pcl.unlock();
+        if (r == CPA1_SCAN_ANSWER) { rx = nullptr; gotAnswer = true; break; }
         if (r == CPA1_SCAN_BURST)
             break;
         if (r == CPA1_SCAN_HDR_FAIL) { rx = nullptr; hdrFail = true; break; }
@@ -291,11 +426,65 @@ int AudioLink::turn(cpa1_pc_t *pc, std::unique_lock<std::mutex> &pcl, std::vecto
             rx = nullptr; hdrFail = true; break;
         }
     }
-    *answered = rx && rx->ok;
+    const qint64 waitMs = t.elapsed();
+    if (!gotAnswer && !(rx && rx->ok) && sc.bad > 0)
+        hdrFail = true;              // a chirp was there, nothing decoded
+    *answered = gotAnswer || (rx && rx->ok);
     *hdrFailOut = hdrFail || (rx && !rx->ok);
+
+    // ---- журнал отладки этого хода
+    const double winS = double(cap.size()) / kSampleRate;
+    const QString win = QStringLiteral("play %1 ms, listen from +%2 samples, window %3 s, peak %4 dBFS, input %5 dBFS")
+                            .arg(playMs).arg(qint64(from - capAtPlay)).arg(winS, 0, 'f', 2)
+                            .arg(dbs(sc.peak_dbfs)).arg(dbs(m_backend->inputLevelDbfs()));
+    if (gotAnswer) {
+        log(QStringLiteral("   <- ANSWER after %1 ms (%2)").arg(waitMs).arg(win));
+    } else if (rx && rx->ok) {
+        log(QStringLiteral("   <- device burst after %1 ms: A%2/C%3, %4, SNR %5 dB, level %6 dBFS, peak %7 dBFS, "
+                           "clip %8, blocks %9 ok / %10 bad, drift %11 ppm, seq %12%13 (%14)")
+                .arg(waitMs).arg(rx->data_prof).arg(rx->ctrl_prof)
+                .arg(rx->ctrl_ok ? QStringLiteral("ACK ok") : QStringLiteral("ACK NOT decoded"))
+                .arg(dbs(rx->snr_da)).arg(dbs(rx->sig_dbfs)).arg(dbs(rx->peak_dbfs)).arg(rx->clip)
+                .arg(rx->nblocks_ok).arg(rx->blocks_bad).arg(dbs(rx->eps_ppm)).arg(rx->seq)
+                .arg((rx->flags & CPA1_F_DEV) ? QString() : QStringLiteral(", NOT from the device"))
+                .arg(win));
+        if (rx->link_id != bs.link_id)
+            log(QStringLiteral("   !! burst of another link %1 (ours %2): another PC / old session")
+                    .arg(rx->link_id, 8, 16, QLatin1Char('0')).arg(bs.link_id, 8, 16, QLatin1Char('0')));
+    } else {
+        const float match = cap.empty() ? 0.0f : cpa1_pc_chirp_peak(cap.data(), cap.size());
+        QString what = match >= 0.25f ? QStringLiteral(">= 0.25 (a chirp is there)")
+                     : match > 0.0f   ? QStringLiteral("~%1 (needs 0.25: too weak, distorted or noise suppression)").arg(double(match), 0, 'f', 2)
+                                      : QStringLiteral("< 0.05 (no chirp at all)");
+        log(QStringLiteral("   <- nothing decoded after %1 ms: chirps %2 (own echo %3, undecodable %4)%5, "
+                           "best chirp match %6; %7%8")
+                .arg(waitMs).arg(sc.chirps).arg(sc.echoes).arg(sc.bad)
+                .arg(call && sc.bad ? QStringLiteral(", last R frame tone SNR %1 dB").arg(dbs(sc.r_snr)) : QString())
+                .arg(what, win, overflow ? QStringLiteral(" [capture ring overflow]") : QString()));
+        if (sc.peak_dbfs < -70.0f)
+            log(QStringLiteral("   !! the microphone gives near silence: wrong input device, muted, or no permission"));
+        else if (sc.peak_dbfs > -1.0f)
+            log(QStringLiteral("   !! the microphone clips (0 dBFS): lower the input gain / move the device away"));
+    }
+    if (m_record.load() && !cap.empty())
+        saveWav(tag + QStringLiteral("_rx.wav"), cap.data(), cap.size());
+
     pcl.lock();
     const int wait = cpa1_pc_turn_end(pc, rx, hdrFail);
+    cpa1_pc_status_t es;
+    cpa1_pc_status(pc, &es);
     pcl.unlock();
+    if (gotAnswer)
+        log(QStringLiteral("   device ANSWERed CALL %1: it hears us at SNR %2 dB, we hear it at SNR %3 dB, "
+                           "start level %4 dBFS, device max profile A%5")
+                .arg(es.call_try).arg(dbs(es.call_snr)).arg(dbs(es.answer_snr)).arg(dbs(es.call_level))
+                .arg(es.dev_max_prof));
+    if (es.state != bs.state || es.call_fallback != bs.call_fallback)
+        log(QStringLiteral("   state %1 -> %2%3").arg(QLatin1String(stateName(bs.state)), QLatin1String(stateName(es.state)),
+                es.call_fallback && !bs.call_fallback
+                    ? QStringLiteral(" (no ANSWER to 7 CALLs: firmware before 0.3.42 or the device does not hear us; "
+                                     "probe HELLO v1)")
+                    : QString()));
     return wait;
 }
 
@@ -344,6 +533,12 @@ void AudioLink::run(int maxVolumePct, QByteArray name)
         s.codeAttempt = st.code_attempt;
         s.devConfirmed = st.dev_confirmed;
         s.codeTriesLeft = st.code_tries_left;
+        s.callTry = st.call_try;
+        s.answered = st.answered;
+        s.callFallback = st.call_fallback;
+        s.callLevel = st.call_level;
+        s.answerSnr = st.answer_snr;
+        s.callSnr = st.call_snr;
         if (speed.size() >= 2 && speed.back().ms > speed.front().ms)
             s.kbps = double(speed.back().bytes - speed.front().bytes) * 8.0
                      / double(speed.back().ms - speed.front().ms);
@@ -364,6 +559,8 @@ void AudioLink::run(int maxVolumePct, QByteArray name)
                 updateStats(st);
                 if (askedAttempt != st.code_attempt) {
                     askedAttempt = st.code_attempt;
+                    log(QStringLiteral("asking the code from the device screen (attempt %1 of 3%2)")
+                            .arg(st.code_attempt).arg(st.code_wrong ? QStringLiteral(", the last one was wrong") : QString()));
                     setState(Code);
                     emit statsChanged();
                     emit codeRequested();
@@ -476,6 +673,8 @@ void AudioLink::run(int maxVolumePct, QByteArray name)
         }
         if (st.state == CPA1_PC_READY && !readyShown) {
             readyShown = true;
+            log(QStringLiteral("==== READY: session confirmed (handshake v%1), A%2/C%3, %4 dBFS")
+                    .arg(st.hs).arg(st.prof_tx).arg(st.ctrl_tx).arg(dbs(st.level_dbfs)));
             setState(Ready);
             if (st.hs == 2)
                 emit codeAccepted(QString());
@@ -488,7 +687,8 @@ void AudioLink::run(int maxVolumePct, QByteArray name)
             emitHint(tr("Too quiet: turn the system volume up"));
         hdrFailRun = hdrFail ? hdrFailRun + 1 : 0;
         if (hdrFailRun >= 3)
-            emitHint(tr("The device is heard but not understood: reduce the noise or move it closer"));
+            emitHint(tr("The device is heard but not understood: reduce the noise or move it closer. "
+                        "Turn off microphone enhancements / noise suppression in the system sound settings"));
 
         if (wait == CPA1_PC_WAIT_CODE)
             continue;                   // шаг 0 спросит код

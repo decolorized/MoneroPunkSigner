@@ -5,6 +5,7 @@
 
 #ifdef FEATHER_HAVE_AUDIO
 
+#include "AudioLink.h"
 #include "AudioPrefs.h"
 #include "utils/config.h"
 
@@ -14,6 +15,9 @@ void installAudioConfig()
     if (installed)
         return;
     installed = true;
+
+    // журнал отладки звука и записи WAV — рядом с settings.json
+    MwAudio::AudioLink::instance()->setDebugDir(Config::defaultConfigDir().path());
 
     MwAudio::setAudioPrefsStore(
         [] {

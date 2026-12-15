@@ -1,13 +1,17 @@
 Источник копии (НЕ ПРАВИТЬ файлы в transfer/ и crypto/ здесь)
 =============================================================
 
+Прошивка ColdPunk 0.3.42, скопировано 2026-12-15 без изменений
+(audio_link.md v6.0: вызов «R2-D2» CALL/ANSWER, старт A0/C0, плавная скорость):
+
+  ColdPunk/src/transfer/cpa1.h        -> transfer/cpa1.h
+  ColdPunk/src/transfer/cpa1_modem.c  -> transfer/cpa1_modem.c   (кадры R: cpa1_r_*)
+  ColdPunk/src/transfer/cpa1_link.c   -> transfer/cpa1_link.c   (только для тестов: роль устройства)
+  ColdPunk/src/transfer/cpa1_fec.c    -> transfer/cpa1_fec.c    (0.3.40, не менялся)
+
 Прошивка ColdPunk 0.3.40, скопировано 2026-12-13 без изменений
 (audio_link.md v5.0: рукопожатие v2, PAKE):
 
-  ColdPunk/src/transfer/cpa1.h        -> transfer/cpa1.h
-  ColdPunk/src/transfer/cpa1_fec.c    -> transfer/cpa1_fec.c
-  ColdPunk/src/transfer/cpa1_modem.c  -> transfer/cpa1_modem.c
-  ColdPunk/src/transfer/cpa1_link.c   -> transfer/cpa1_link.c   (только для тестов: роль устройства)
   ColdPunk/src/crypto/x25519.c/.h (с mw_x25519_map), pake.c/.h, aead_chacha.c/.h,
                      sha2.c, hmac_pbkdf2.c, hash.h, memzero.c/.h, random.h  -> crypto/
 
@@ -20,7 +24,7 @@
   ColdPunk/src/transfer/cpa1.h, cpa1_link.c -> tests/dev_v1/transfer/
   (имена переименованы обёрткой tests/dev_v1/dev_v1.c, модем и FEC — текущие).
 
-Спецификация: ColdPunk/tools/docs/audio_link.md v5.0 (§10.4: пробная HELLO v1,
+Спецификация: ColdPunk/tools/docs/audio_link.md v6.0 (§6.7, §7.1: вызов R; §8.1: плавная скорость; §10.4: пробная HELLO v1,
 на ABORT(3) — ввод кода, HELLO v2 с PAKE; неверный код — ABORT(9), 3 попытки;
 старые прошивки — v1, §10.7).
 

@@ -1,7 +1,7 @@
 // ============================================================================
 // CPA1 - the sound (speaker / microphone) link, PC side.
 //
-// Normative description: ColdPunk tools/docs/audio_link.md (v5.0). This is a
+// Normative description: ColdPunk tools/docs/audio_link.md (v6.0). This is a
 // C port of the PC role of tools/audio_link/cpa1_proto.py (Endpoint +
 // Session, role "pc") plus the rules the model leaves to the program and
 // that cpa1_courier.py implements: the version check of HELLO_R, the profile
@@ -16,8 +16,13 @@
 // The modem, FEC and crypto are the device's own code, copied unchanged from
 // the ColdPunk firmware into transfer/ and crypto/ (see SOURCE.txt).
 //
-// One cpa1_pc_t = one connection. Handshake v2 (firmware 0.3.40, §10.4): the
-// PC first sends a version probe (HELLO v1). Firmware 0.3.40 answers ABORT(3):
+// One cpa1_pc_t = one connection. v6.0 (firmware 0.3.42, §6.7, §7.1): the
+// connection starts with the "R2-D2" call: slow whistling CALL frames at
+// -36, -30 ... -12 dBFS (up to 7), the device ANSWERs one. Then the user types
+// the code and HELLO v2 goes out at the level of the answered CALL, at A0/C0;
+// the profile then moves one step per burst (§8.1). No ANSWER after 7 CALLs:
+// older firmware, the PC goes on with the version probe below.
+// Handshake v2 (firmware 0.3.40, §10.4): the PC sends a version probe (HELLO v1). Firmware 0.3.40 answers ABORT(3):
 // state CPA1_PC_NEED_CODE, the user types the code from the device screen
 // (cpa1_pc_enter_code), and the PC calls again with HELLO v2 (PAKE) on a new
 // link_id inside the same cpa1_pc_t. A wrong code: ABORT(9) is delivered and
@@ -49,6 +54,7 @@ extern "C" {
 #define CPA1_PC_HS_EXTRA_TRIES    4u
 #define CPA1_PC_NAME_MAX         32u
 #define CPA1_PC_INBOX_MAX        64u   // protocol-3 messages waiting for the program
+#define CPA1_PC_R_TRIES           7u   // CALLs before the version probe (§7.1, R_TRIES)
 
 // Fills `out` with `n` bytes from the OS random generator (cpa1_os_random.c
 // gives one for Windows, macOS, Linux and the BSDs). Returns false on failure.
@@ -71,9 +77,11 @@ typedef enum {
     CPA1_PC_ABORTED,           // ABORT sent or received (abort_reason)
     CPA1_PC_CLOSED,            // cipher / counter failure, CLOSE received or sent
     CPA1_PC_LOST,              // cpa1_pc_turn_end() gave up (lost_reason)
-    CPA1_PC_NEED_CODE          // v2: nothing to send until the user types the code from the
+    CPA1_PC_NEED_CODE,         // v2: nothing to send until the user types the code from the
                                // device screen (cpa1_pc_enter_code). status.code_wrong: the last
                                // code was wrong (attempt status.code_attempt of 3)
+    CPA1_PC_CALLING            // v6.0: CALL frames out, waiting for the ANSWER (status.call_try
+                               // of CPA1_PC_R_TRIES: «Вызываю устройство… (попытка N из 7)»)
 } cpa1_pc_state_t;
 
 // Why the loop gave up (CPA1_PC_LOST).
@@ -122,22 +130,35 @@ typedef struct {
     bool     closing;          // cpa1_pc_close() was called, the ending is not on the air yet:
                                // keep running turns until last_burst (v2: cancel while CONFIRM
                                // is out waits for CONFIRMED, then SEALED{CLOSE})
+    // the "R2-D2" call (v6.0, §6.7, §7.1)
+    uint8_t  call_try;         // number of the CALL on the air, 1..7 (0: no call made)
+    bool     answered;         // the device ANSWERed a CALL («Устройство ответило»)
+    bool     call_fallback;    // 7 CALLs without an ANSWER: firmware before 0.3.42, probe HELLO v1
+    float    call_level;       // level of the answered CALL, dBFS (the handshake starts there)
+    float    answer_snr;       // my SNR of the ANSWER, dB
+    float    call_snr;         // the device's SNR of my CALL, dB (ANSWER byte 8)
+    float    turn_peak_dbfs;   // debug: peak of the last answer window (cpa1_pc_scan), dBFS
 } cpa1_pc_status_t;
 
 typedef struct cpa1_pc cpa1_pc_t;
 
-// A new connection: random link_id, the version probe (HELLO v1) queued.
+// A new connection: random link_id, the "R2-D2" call first (v6.0, §7.1);
+// without an ANSWER after 7 CALLs the version probe (HELLO v1) follows.
 // `name` = program name shown on the device (ASCII, up to 32 bytes).
 // max_vol_pct = setting "Макс. громкость" 10..100 (70 = -9 dBFS).
 // About 1.3 MB (stream buffers). NULL when out of memory / no randomness.
 cpa1_pc_t* cpa1_pc_create(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name);
-// Same with a given link_id for the probe (tests, appendix A.10). 0 = random.
+// No call: the version probe (HELLO v1) right away, with a given link_id
+// (tests, appendix A.10). 0 = random.
 cpa1_pc_t* cpa1_pc_create_ex(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
                              uint32_t link_id);
 // Firmware 0.3.40+ only: no probe, HELLO v2 with the code typed already
 // (6 digits, as cpa1_pc_enter_code). link_id 0 = random. Random bytes are
 // taken in the order link_id (if 0), nonce_pc (16), y_pc (32) - appendix A.10a.
 // NULL also when `code` is not 6 digits.
+// The call with a given link_id (tests). 0 = random.
+cpa1_pc_t* cpa1_pc_create_call(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
+                               uint32_t link_id);
 cpa1_pc_t* cpa1_pc_create_v2(const cpa1_pc_port_t* port, unsigned max_vol_pct, const char* name,
                              uint32_t link_id, const char* code);
 void       cpa1_pc_destroy(cpa1_pc_t* p);     // wipes keys and buffers
@@ -193,7 +214,11 @@ size_t cpa1_pc_build(cpa1_pc_t* p, int16_t* out, size_t cap);
 typedef enum {
     CPA1_SCAN_MORE = 0,        // need more samples (the caller watches T_REPLY / T_BURST_MAX)
     CPA1_SCAN_BURST,           // *rx holds a device burst (rx->ok may be false: not decodable)
-    CPA1_SCAN_HDR_FAIL         // a burst is there but its header does not decode
+    CPA1_SCAN_HDR_FAIL,        // not returned since v6.0 (an undecodable chirp only counts in
+                               // scan.bad and the search goes on; at the end of the window
+                               // pass hdr_fail = scan.bad > 0 to cpa1_pc_turn_end)
+    CPA1_SCAN_ANSWER           // v6.0: the device's ANSWER to my CALL (call cpa1_pc_turn_end
+                               // with rx = NULL, hdr_fail = false)
 } cpa1_scan_res_t;
 
 typedef struct {
@@ -201,6 +226,13 @@ typedef struct {
     bool   found;              // an up-chirp at pos
     size_t pos;
     size_t need;               // samples after pos for the whole burst (0 = header not read yet)
+    // debug: what the search saw in this window
+    unsigned chirps;           // up-chirps found (own echo and undecodable ones included)
+    unsigned echoes;           // own bursts heard back (direction PC, or my CALL)
+    unsigned bad;              // chirps whose frame / header did not decode
+    float    r_snr;            // CALL phase: tone SNR of the last R frame tried, dB
+    float    peak_dbfs;        // loudest sample of the window so far
+    size_t   seen;             // samples of the window looked at
 } cpa1_scan_t;
 
 // Masks this receiver proposed to the device (for cpa1_receive()).
@@ -211,7 +243,15 @@ cpa1_scan_res_t cpa1_pc_scan(cpa1_pc_t* p, cpa1_scan_t* s, const int16_t* x, siz
                              const cpa1_rx_t** rx);
 // The caller's view of the deadline: true when nothing was found yet (then
 // T_REPLY applies), false once a chirp is being received (T_BURST_MAX).
+// The capture should never hold runs of exact digital zeros: the chirp search
+// of firmware 0.3.42 (cpa1_find_burst) takes an all-zero window next to sound
+// for a chirp. QtAudioBackend adds +-1 LSB dither and does not zero the input.
 static inline bool cpa1_pc_scan_waiting(const cpa1_scan_t* s) { return !s->found; }
+
+// Debug: how well the window x[0, n) matches the up-chirp. Returns the highest
+// of the thresholds 0.25 (the one the scan uses), 0.18, 0.12, 0.08, 0.05 at
+// which a chirp is found, 0 = none even at 0.05 (no device sound at all).
+float cpa1_pc_chirp_peak(const int16_t* x, size_t n);
 
 // End of a turn. `rx` = the answer (CPA1_SCAN_BURST), or NULL: nothing heard
 // within T_REPLY. `hdr_fail` = a burst was heard but not decoded. Returns the

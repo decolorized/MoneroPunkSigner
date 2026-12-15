@@ -17,6 +17,8 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QTimer>
 
 #include <atomic>
@@ -40,7 +42,7 @@ extern "C" void mw_random_bytes(void *out, size_t len) { cpa1_os_random(out, len
 
 static int g_fail = 0;
 static std::atomic_int g_devState{0}, g_confirms{0};   // переживают SimBackend
-static std::atomic_int g_devFails{0}, g_devLocked{0}, g_devAbort{0};
+static std::atomic_int g_devFails{0}, g_devLocked{0}, g_devAbort{0}, g_answers{0};
 #define CHECK(c) do { if (!(c)) { ++g_fail; qWarning("FAIL %s:%d: %s", __FILE__, __LINE__, #c); } } while (0)
 
 // ---------------------------------------------------------------- device app (protocol 3)
@@ -158,6 +160,7 @@ public:
         std::vector<int16_t> y;
         channel(x, n, 2000, 3000, y);
         bool reply = false;
+        size_t ans = 0;                    // v6.0: the ANSWER to a CALL
         size_t pos, next;
         if (cpa1_find_burst(y.data(), y.size(), 0, 0.25f, &pos, &next)) {
             static cpa1_rx_t rx;
@@ -167,7 +170,16 @@ public:
                 reply = dev_v1_on_burst(m_dev1, &rx, m_now += 2000);
             } else {
                 cpa1_receive(y.data(), y.size(), pos, cpa1_dev_rx_masks(m_dev), m_work, &rx);
-                reply = cpa1_dev_on_burst(m_dev, &rx, m_now += 2000);
+                if (rx.ok) {
+                    reply = cpa1_dev_on_burst(m_dev, &rx, m_now += 2000);
+                } else if (m_answerCalls) {          // §6.7: not OFDM -> an R frame?
+                    cpa1_r_t rr; uint8_t f[CPA1_R_LEN]; float lv;
+                    if (cpa1_r_receive(y.data(), y.size(), pos, &rr)
+                        && cpa1_dev_on_call(m_dev, &rr, m_now += 2000, f, &lv)) {
+                        ans = cpa1_r_burst(f, std::pow(10.0f, lv / 20.0f), m_reply.data(), m_reply.size());
+                        ++g_answers;
+                    }
+                }
             }
         }
         if (m_v1) {
@@ -192,8 +204,20 @@ public:
             if (ds.code[0]) { std::lock_guard<std::mutex> lk2(m_mx); m_devCode = QString::fromLatin1(ds.code); }
         }
         std::lock_guard<std::mutex> lk(m_mx);
-        const quint64 from = m_cap.size();
-        if (reply) {
+        // the microphone hears our own burst first (no mute); the answer can only
+        // start after it: listen from the end of our burst, as QtAudioBackend does
+        const quint64 start = m_cap.size();
+        {
+            std::vector<int16_t> echo;
+            channel(x, n, 600, 0, echo);
+            m_cap.insert(m_cap.end(), echo.begin(), echo.end());
+        }
+        const quint64 from = start + n;
+        if (ans) {
+            std::vector<int16_t> z;
+            channel(m_reply.data(), ans, 7200, 4000, z);
+            m_cap.insert(m_cap.end(), z.begin(), z.end());
+        } else if (reply) {
             const size_t k = m_v1 ? dev_v1_build(m_dev1, m_reply.data(), m_reply.size())
                                   : cpa1_dev_build(m_dev, m_reply.data(), m_reply.size());
             std::vector<int16_t> z;
@@ -204,6 +228,7 @@ public:
     }
 
     QString devCode() const { std::lock_guard<std::mutex> lk(m_mx); return m_devCode; }
+    bool m_answerCalls = true;             // false: firmware 0.3.40-0.3.41 (no R frames)
 
 private:
     QString m_devCode;
@@ -258,11 +283,18 @@ int main(int argc, char **argv)
     clock.start();
 
     QString err;
+    QTemporaryDir dbg;
+    link->setDebugDir(dbg.path());
+    link->setRecordAudio(true);
+    int debugLines = 0;
+    QObject::connect(link, &MwAudio::AudioLink::debugLine, [&](const QString &) { ++debugLines; });
     CHECK(link->connectLink(std::move(sim), 70, QStringLiteral("MoneroPunkSigner"), &err));
-    // v5.0: probe -> ABORT(3) -> the code field; the probe costs no try
+    // v6.0: CALL -> ANSWER -> the code field (no probe); costs no try
     const QString code1 = simp->devCode();
     CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code && codeAsked; }, 60000));
     CHECK(codeAsked && link->stats().hs == 2 && !link->stats().codeWrong && link->stats().codeAttempt == 1);
+    CHECK(link->stats().answered && link->stats().callTry == 1 && !link->stats().callFallback && g_answers == 1);
+    CHECK(link->stats().bursts == 1 && link->stats().profTx == 0 && link->stats().ctrlTx == 0);
     CHECK(g_devFails == 0 && simp->devCode() == code1 && link->code().isEmpty());
     {
         CHECK(link->enterCode(QStringLiteral("12")) == MwAudio::AudioLink::CodeFormat);
@@ -284,6 +316,20 @@ int main(int argc, char **argv)
     CHECK(waitFor([&] { return link->isReady(); }, 60000));
     CHECK(link->stats().codeOk && g_devFails == 0 && g_confirms == 1);
     qInfo("connected in %.1f s", clock.elapsed() / 1000.0);
+    {
+        // debug: log file, lines, WAV files of the first turns
+        const QString logText = link->debugLog().join('\n');
+        CHECK(debugLines > 5 && logText.contains("CALL 1 of 7") && logText.contains("ANSWER")
+              && logText.contains("READY"));
+        QFile lf(link->debugLogPath());
+        CHECK(lf.open(QIODevice::ReadOnly) && lf.readAll().contains("device ANSWERed CALL 1"));
+        CHECK(!link->recordingDir().isEmpty() && QFile::exists(link->recordingDir() + "/001_tx.wav")
+              && QFile::exists(link->recordingDir() + "/001_rx.wav"));
+        QFile w1(link->recordingDir() + "/001_tx.wav");
+        CHECK(w1.open(QIODevice::ReadOnly) && w1.size() == 44 + 2 * CPA1_R_BURST_LEN && w1.read(4) == "RIFF");
+        qInfo().noquote() << "debug log sample:\n" << link->debugLog().mid(0, 8).join('\n');
+        link->setRecordAudio(false);
+    }
 
     // Операция 1: INFO через Wallet поверх звука.
     {
@@ -410,7 +456,26 @@ int main(int argc, char **argv)
         CHECK(g_devFails == 0 && bursts == 1);
         CHECK(link->state() == MwAudio::AudioLink::Idle);
     }
-    // Old firmware 0.3.39: the probe is a v1 HELLO, so v1 goes on (code after REVEAL, «Совпадает»)
+    // Firmware 0.3.40-0.3.41: no ANSWER to 7 CALLs -> the probe HELLO v1 -> ABORT(3) -> the code
+    {
+        auto sim5 = std::make_unique<SimBackend>();
+        sim5->m_answerCalls = false;
+        SimBackend *s5 = sim5.get();
+        const QString c5 = s5->devCode();
+        int maxTry = 0;
+        auto cn = QObject::connect(link, &MwAudio::AudioLink::statsChanged, [&] {
+            maxTry = std::max(maxTry, link->stats().callTry); });
+        CHECK(link->connectLink(std::move(sim5), 70, QStringLiteral("MoneroPunkSigner"), &err));
+        CHECK(waitFor([&] { return link->state() == MwAudio::AudioLink::Code; }, 90000));
+        const auto s = link->stats();
+        CHECK(s.callFallback && !s.answered && s.callTry == 7 && maxTry == 7 && s.hs == 2);
+        CHECK(s5->devCode() == c5 && g_devFails == 0 && s.bursts >= 8);
+        CHECK(link->debugLog().join('\n').contains("no ANSWER to 7 CALLs"));
+        QObject::disconnect(cn);
+        link->disconnectLink();
+        qInfo("no ANSWER (0.3.40-0.3.41): fell back to the probe after %u bursts", s.bursts);
+    }
+    // Old firmware 0.3.39: no ANSWER, then the probe is a v1 HELLO, so v1 goes on (code after REVEAL, «Совпадает»)
     {
         auto sim4 = std::make_unique<SimBackend>(true);
         SimBackend *s4 = sim4.get();

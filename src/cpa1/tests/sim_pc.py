@@ -4,8 +4,11 @@ Python device model (ColdPunk tools/audio_link/cpa1_proto.py, role "dev")
 through the channel model of tools/audio_link/sim.py. The ColdPunk folder is
 only read (imports), nothing is written there.
 
-The model device is 0.3.40 (handshake v2, audio_link.md v5.0): the PC probes
-with HELLO v1, gets ABORT(3), the "user" types dev.code, HELLO v2 follows.
+The model device is 0.3.42 (audio_link.md v6.0): the PC CALLs, the device
+ANSWERs (§6.7, §7.1), the "user" types dev.code, HELLO v2 follows at the
+level of the answered CALL, A0/C0, one profile step per burst.
+--no-answer: the device does not answer CALLs (0.3.40-0.3.41): after 7 CALLs
+the PC probes with HELLO v1, gets ABORT(3), then the code and HELLO v2.
 --wrong N: type N wrong codes first (N = 3: the device must lock).
 --v1: the device is 0.3.38-0.3.39 (handshake v1, «Совпадает»).
 
@@ -26,12 +29,14 @@ if "--wrong" in sys.argv:
     i = sys.argv.index("--wrong"); WRONG = int(sys.argv[i + 1]); del sys.argv[i:i + 2]
 V1 = "--v1" in sys.argv
 if V1: sys.argv.remove("--v1")
+NOANS = V1 or "--no-answer" in sys.argv
+if "--no-answer" in sys.argv: sys.argv.remove("--no-answer")
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(cp, "tools", "audio_link"))
 import numpy as np
 from cpa1_ref import FS
 from cpa1_proto import Endpoint, Session, DeviceApp
-from sim import PCApp, scenarios, OPS, GAP, T_REPLY
+from sim import PCApp, scenarios, OPS, GAP, T_REPLY, r_rx
 
 L = ctypes.CDLL(os.path.join(HERE, "libpc.so"))
 L.pc_max.restype = ctypes.c_size_t; L.pc_build.restype = ctypes.c_size_t
@@ -52,8 +57,11 @@ class St(ctypes.Structure):
                 ("hs", ctypes.c_uint8), ("code_ok", ctypes.c_bool), ("checking", ctypes.c_bool),
                 ("code_wrong", ctypes.c_bool), ("code_attempt", ctypes.c_uint8),
                 ("dev_confirmed", ctypes.c_bool), ("code_failed", ctypes.c_bool),
-                ("code_tries_left", ctypes.c_uint8), ("last_burst", ctypes.c_bool), ("closing", ctypes.c_bool)]
-READY, NEED_CODE = 2, 6
+                ("code_tries_left", ctypes.c_uint8), ("last_burst", ctypes.c_bool), ("closing", ctypes.c_bool),
+                ("call_try", ctypes.c_uint8), ("answered", ctypes.c_bool), ("call_fallback", ctypes.c_bool),
+                ("call_level", ctypes.c_float), ("answer_snr", ctypes.c_float), ("call_snr", ctypes.c_float),
+                ("turn_peak_dbfs", ctypes.c_float)]
+READY, NEED_CODE, CALLING = 2, 6, 7
 assert ctypes.sizeof(St) == L.pc_status_size(), (ctypes.sizeof(St), L.pc_status_size())
 
 
@@ -77,9 +85,18 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
         stats["bursts"] += 1
         y, _ = chan_pd(x)
         t += len(x) / FS + GAP
-        heard = dev.on_burst(__import__("sim").rx(y, dev.rx_masks))
+        r0 = __import__("sim").rx(y, dev.rx_masks)
+        heard = dev.on_burst(r0)
+        ans = None
+        if not heard and not r0.get("ok") and not NOANS:
+            ans = dev.on_call(r_rx(y), t)                   # §6.7: not OFDM -> try an R frame
         if dev.code != typed["codes"][-1]: typed["codes"].append(dev.code)
-        if heard:
+        if ans is not None:
+            stats["answers"] = stats.get("answers", 0) + 1
+            y2, _ = chan_dp(ans)
+            t += len(ans) / FS + GAP
+            cap = np.concatenate([np.zeros(int(GAP * FS)), y2, np.zeros(2000)])
+        elif heard:
             s = dev.session
             if s and s.state == "wait_user":
                 # v4.4: the user types the device code on the PC; once the PC
@@ -101,20 +118,23 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
             x2, _ = dev.build(); stats["bursts"] += 1
             y2, _ = chan_dp(x2)
             t += len(x2) / FS + GAP
-            cap = np.concatenate([np.zeros(int(GAP * FS)), y2])
+            cap = np.concatenate([np.zeros(int(GAP * FS)), y2, np.zeros(2000)])
         else:
             cap = np.zeros(int(T_REPLY * FS) + 4000)
             t += T_REPLY
+        # a real capture never holds exact digital zeros (QtAudioBackend dithers +-1 LSB)
+        cap = cap + (np.random.default_rng(len(cap)).integers(-1, 2, len(cap)) / 32768)
         q = np.round(np.clip(cap, -1, 32767 / 32768) * 32768).astype(np.int16)
         h = ctypes.c_int()
         w = L.pc_turn(q.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(len(q)), ctypes.byref(h))
         if not h.value: stats["timeouts"] += 1
+        if st.state == CALLING or h.value == 2: stats["calls"] = stats.get("calls", 0) + 1
         while True:
             k = L.pc_recv(rbuf, len(rbuf))
             if not k: break
             app.on_msg(bytes(rbuf[:k]), t)
         L.pc_status(ctypes.byref(st))
-        profs.append(st.prof_tx)
+        if st.state != CALLING and st.state != NEED_CODE: profs.append(st.prof_tx)
         if st.tx_prog: tx_prog.append((st.tx_done, st.tx_total))
         if st.rx_prog: rx_prog.append((st.rx_done, st.rx_total))
         if verbose:
@@ -138,6 +158,7 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
             if (app.wait and app.wait[0] == "WAIT") or dev.busy: t += 1.0
     L.pc_status(ctypes.byref(st))
     mono = all(b >= a for a, b in zip(tx_prog, tx_prog[1:]) if b >= a or True) if tx_prog else True
+    assert (st.answered and not st.call_fallback) if not NOANS else (st.call_fallback and not st.answered), st.call_try
     if not V1:
         # §10.2: the probe spends no try; each wrong code one try and a new code
         assert probe_fails == 0, probe_fails
@@ -151,6 +172,9 @@ def run(name, chan_pd, chan_dp, ops, limit_s=900, user_delay=2, verbose=False, s
     return dict(name=name, ok=app.done() or (WRONG >= 3 and st.code_failed), time_s=round(t, 1), state=st.state,
                 lost=st.lost_reason, stats=stats, hs=st.hs, typed=typed,
                 errors=app.results.get("errors"), files={k: len(v) for k, v in app.results.items() if k.startswith("file")},
+                call=dict(tries=st.call_try, answered=st.answered, fallback=st.call_fallback,
+                          level=st.call_level, answer_snr=round(st.answer_snr, 1), call_snr=st.call_snr),
+                max_step=max([abs(b - a) for a, b in zip(profs, profs[1:])] or [0]),
                 pc_bad_tag=st.acks_bad_tag, dev_bad_tag=dev.stats["acks_bad_tag"], prof_max_pc=max(profs) if profs else 0,
                 dev_prof_max=dev.data_prof, tx_prog=tx_prog, rx_prog=rx_prog)
 

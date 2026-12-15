@@ -5,7 +5,10 @@
 //
 // Один на всё приложение (instance()): подключение, ввод 6-значного кода с
 // экрана устройства ОДИН раз за подключение, дальше сессия живёт до
-// «Отключить» или потери связи. v5.0 (§10.4): сначала пробная HELLO v1;
+// «Отключить» или потери связи. v6.0 (§6.7, §7.1): сначала вызов «R2-D2» —
+// до 7 свистящих кадров CALL (−36 … −12 dBFS); устройство 0.3.42+ отвечает
+// ANSWER, и сразу спрашиваем код (HELLO v2 на уровне ответа, профили A0/C0).
+// Нет ответа — прошивка старше: как в v5.0 (§10.4): пробная HELLO v1;
 // прошивка 0.3.40 отвечает ABORT(3) — тогда спрашиваем код (Code), шлём
 // HELLO v2 с PAKE (Checking), код проверяет само устройство; неверный —
 // снова Code с «попытка N из 3». Старая прошивка (0.3.38–0.3.39): v1 —
@@ -27,6 +30,7 @@
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 
 #include <atomic>
 #include <condition_variable>
@@ -50,7 +54,7 @@ class AudioLink : public QObject
 public:
     enum State {
         Idle = 0,       // не подключено
-        Calling,        // ждём ответа устройства (пробная HELLO); громкость растёт по шагам
+        Calling,        // вызов CALL (stats.callTry из 7) или пробная HELLO; громкость растёт по шагам
         Code,           // ввести код с экрана устройства (v1: затем «Совпадает» на устройстве)
         Ready,          // код подтверждён, канал зашифрован
         Lost,           // связь потеряна / сессия закрыта (см. lastError())
@@ -77,6 +81,13 @@ public:
         quint32 bursts = 0, timeouts = 0, blocksBad = 0, blocksRx = 0;
         bool    peerBusy = false;
         double  kbps = 0.0;           // за последние 2 пачки с данными
+        // вызов «R2-D2» (v6.0)
+        int     callTry = 0;          // номер CALL в эфире 1..7 (0 — не было)
+        bool    answered = false;     // устройство ответило на вызов
+        bool    callFallback = false; // 7 вызовов без ответа: прошивка до 0.3.42
+        float   callLevel = 0.0f;     // уровень CALL, на который ответили
+        float   answerSnr = 0.0f;     // ОСШ ответа у нас
+        float   callSnr = 0.0f;       // ОСШ нашего CALL у устройства
     };
 
     static AudioLink *instance();
@@ -98,6 +109,18 @@ public:
     // v1: срок на ввод кода и «Совпадает» (T_CODE: устройство ждёт 120 с).
     // v2 устройство ждёт ввода сколько угодно (код на экране, связи нет).
     static constexpr int kCodeTimeoutMs = 125000;
+
+    // Отладка (§14 п. 10). Журнал пишется всегда: в память (последние строки),
+    // в файл <dir>/coldpunk_audio.log и сигналом debugLine. Запись звука
+    // (WAV каждой пачки и окна ответа) — только если включить её явно; папка
+    // <dir>/coldpunk_audio_<дата-время>/ создаётся при подключении.
+    void setDebugDir(const QString &dir);
+    QString debugDir() const;
+    void setRecordAudio(bool on) { m_record.store(on); }
+    bool recordAudio() const { return m_record.load(); }
+    QString recordingDir() const;               // папка текущей записи (пусто — нет)
+    QStringList debugLog() const;               // последние строки журнала
+    QString debugLogPath() const;
 
     State   state() const { return State(m_state.load()); }
     bool    isReady() const { return state() == Ready; }
@@ -125,6 +148,7 @@ signals:
     // Подсказка пользователю (§14 п. 9). Одна и та же — один раз за подключение.
     void hint(const QString &text);
     void linkLost(const QString &reason);
+    void debugLine(const QString &line);  // строка журнала отладки
 
 private:
     explicit AudioLink(QObject *parent = nullptr);
@@ -139,6 +163,8 @@ private:
     void setState(State s);
     void fail(const QString &why);
     void emitHint(const QString &text);
+    void log(const QString &line);
+    void saveWav(const QString &name, const int16_t *x, size_t n);
 
     std::unique_ptr<AudioBackend> m_backend;
     std::mutex        m_pcMx;               // ядро cpa1_pc (поток линка и enterCode)
@@ -158,6 +184,10 @@ private:
     Stats   m_stats;
     QString m_code, m_error, m_describe;
     QSet<QString> m_hintsShown;
+    QString m_debugDir, m_recDir;
+    QStringList m_log;
+    std::atomic_bool m_record{false};
+    int m_turnNo = 0;
 };
 
 } // namespace MwAudio
