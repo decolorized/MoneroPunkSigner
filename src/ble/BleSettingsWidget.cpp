@@ -18,6 +18,7 @@
 #include "BleConnectDialog.h"
 #include "BleLink.h"
 #include "BlePairing.h"
+#include "PairProtect.h"
 #include "BlePrefs.h"
 
 namespace MwBle {
@@ -84,7 +85,8 @@ BleSettingsWidget::BleSettingsWidget(QWidget *parent)
     connect(m_forget, &QPushButton::clicked, this, [this] {
         BlePairing &store = BlePairing::instance();
         const auto r = QMessageBox::question(this, tr("Forget paired devices"),
-            tr("Delete this PC's pairing key and the list of paired devices (%1)?\n\n"
+            tr("Delete this PC's pairing key and the list of paired devices (%1), with its key in the "
+               "TPM or the OS keyring?\n\n"
                "Every device will ask for the code again. The file is shared with mwlink, so it "
                "forgets them too. On the device the PC is removed in Settings → «Привязанные ПК».")
                 .arg(QDir::toNativeSeparators(store.path())));
@@ -167,14 +169,27 @@ void BleSettingsWidget::refreshPairing()
         return;
     }
     m_pairing->setEnabled(true);
+    const QString prot = store.protection();
+    m_forget->setEnabled(QFile::exists(store.path()));
+    if (prot == QLatin1String("locked")) {
+        m_pairInfo->setText(tr("The pairing file cannot be opened on this computer (made on another PC or user, "
+                               "or the TPM was cleared). Pairing is off. To start again: «Forget paired devices», "
+                               "then remove this PC on the device and pair again."));
+        m_pairInfo->setToolTip(store.lockedReason());
+        return;
+    }
+    m_pairInfo->setToolTip(QDir::toNativeSeparators(store.path()));
     const QList<BlePairing::Record> devs = store.devices(QStringLiteral("ble"));
-    const int all = store.devices().size();
     QStringList names;
     for (const BlePairing::Record &r : devs)
         names << (r.name.isEmpty() ? (r.deviceId.isEmpty() ? tr("unnamed") : r.deviceId) : r.name);
-    m_pairInfo->setText(devs.isEmpty() ? tr("No paired devices.")
-                                       : tr("Paired: %1").arg(names.join(QStringLiteral(", "))));
-    m_forget->setEnabled(all > 0 || QFile::exists(store.path()));
+    QString text = devs.isEmpty() ? tr("No paired devices.")
+                                  : tr("Paired: %1").arg(names.join(QStringLiteral(", ")));
+    if (!prot.isEmpty())   // §7.6: показать защиту файла
+        text += QStringLiteral(" ") + (prot == QLatin1String("none")
+            ? tr("The pairing file is not encrypted (no TPM, DPAPI or OS keyring here): only file permissions protect it.")
+            : tr("The pairing file is encrypted: %1.").arg(pairProtectTitle(prot)));
+    m_pairInfo->setText(text);
 }
 
 } // namespace MwBle

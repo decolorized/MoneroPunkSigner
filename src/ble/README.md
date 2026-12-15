@@ -10,7 +10,14 @@
   код спрашивается снова; ключ не сошёлся — ошибка, на код не переходим.
 - `BlePairing` — файл привязок, общий с mwlink (`pairing.py`):
   `%APPDATA%\ColdPunk\pairing.json` (Windows), `~/.coldpunk/pairing.json`
-  (иначе), `COLDPUNK_PAIRING=<путь>|off`. В нём закрытый ключ ПК (0600).
+  (иначе), `COLDPUNK_PAIRING=<путь>|off`. В нём закрытый ключ ПК.
+- `PairProtect*` — защита этого файла (ble_client.md §7.6, версия 2):
+  содержимое в ChaCha20-Poly1305, ключ файла обёрнут TPM + DPAPI или DPAPI
+  (Windows), связкой ключей ОС (Linux: Secret Service / KWallet 5 по D-Bus;
+  macOS: Keychain). Без них — открытый файл 0600 (версия 1). Выбор:
+  `COLDPUNK_PAIRING_PROTECT=auto|tpm|dpapi|keyring|none`. Старый файл
+  переводится при первом чтении. Файл, который на этом ПК не открывается,
+  не перезаписывается: привязка выключена до «Forget paired devices».
 - `BleTransport` — `MwLink::ITransport`: HidOperation, мастер офлайн-подписи,
   сверка кошелька, восстановление ключей работают по Bluetooth как по USB.
 - Радио:
@@ -34,6 +41,8 @@
 Тест: `-DCPB1_BUILD_TESTS=ON`, `ctest -R ble_link` (BleLink + HelperBleRadio +
 BleTransport против устройства из прошивки за фиктивным помощником
 `tests/fake_helper.c`, в том числе привязка: предложение, PAIRED,
-соединение без кода, устройство забыло ПК); `ctest -R winrt_radio` (Linux/macOS: WinRtBleRadio +
+соединение без кода, устройство забыло ПК); `ctest -R ble_pairing` (файл
+привязки версии 2 с поддельной защитой: шифрование, перевод, подмена,
+чужой ПК, «Forget»); `ctest -R winrt_radio` (Linux/macOS: WinRtBleRadio +
 BleLink против устройства прошивки за подделкой ядра `tests/fake_winrt.cpp`,
 события из чужого потока, как из пула Windows).

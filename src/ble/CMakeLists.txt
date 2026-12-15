@@ -13,6 +13,9 @@
 #   BleConnectDialog       — «Connect ColdPunk by Bluetooth»
 #   BlePrefs, BleSettingsWidget — настройки
 #   BlePairing             — привязанные устройства (0.3.41), файл общий с mwlink
+#   PairProtect*           — защита файла привязки (§7.6): TPM + DPAPI / DPAPI
+#                            (Windows), Secret Service / KWallet по D-Bus (Linux),
+#                            Keychain (macOS)
 #
 # Нужны цели feather_hid (MwLink, Wallet, ITransport) и feather_cpb1.
 # На Linux/macOS Qt Bluetooth необязателен: без него работает только помощник.
@@ -39,6 +42,8 @@ add_library(feather_ble STATIC
     BlePrefs.cpp
     BlePairing.h
     BlePairing.cpp
+    PairProtect.h
+    PairProtect.cpp
     BleSettingsWidget.h
     BleSettingsWidget.cpp
 )
@@ -53,6 +58,27 @@ target_link_libraries(feather_ble
         Qt6::Widgets
 )
 target_compile_features(feather_ble PUBLIC cxx_std_17)
+
+# Защита файла привязки (ble_client.md §7.6)
+if (WIN32)
+    target_sources(feather_ble PRIVATE PairProtectWin.cpp)
+    target_compile_definitions(feather_ble PRIVATE FEATHER_PAIRPROTECT_WIN=1)
+    target_link_libraries(feather_ble PRIVATE ncrypt crypt32)
+elseif (APPLE)
+    target_sources(feather_ble PRIVATE PairProtectMac.cpp)
+    target_compile_definitions(feather_ble PRIVATE FEATHER_PAIRPROTECT_MAC=1)
+    target_link_libraries(feather_ble PRIVATE "-framework Security" "-framework CoreFoundation")
+else()
+    find_package(Qt6 COMPONENTS DBus QUIET)
+    if (Qt6DBus_FOUND)
+        target_sources(feather_ble PRIVATE PairProtectLinux.cpp)
+        target_link_libraries(feather_ble PRIVATE Qt6::DBus)
+        target_compile_definitions(feather_ble PRIVATE FEATHER_PAIRPROTECT_DBUS=1)
+    else()
+        message(WARNING "feather_ble: Qt6 DBus not found: the pairing file will not be protected by the "
+            "OS keyring (plain file, mode 0600)")
+    endif()
+endif()
 
 option(WITH_QT_BLUETOOTH "Use Qt Bluetooth for the ColdPunk Bluetooth link when available (Linux, macOS)" ON)
 if (WIN32)
@@ -105,6 +131,10 @@ if (CPB1_BUILD_TESTS)
     target_include_directories(cpb1_fake_helper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cpa1/transfer ${CMAKE_CURRENT_SOURCE_DIR}/../cpb1/tests)
     target_link_libraries(cpb1_fake_helper PRIVATE feather_cpa1)
     add_test(NAME ble_link COMMAND test_ble_link $<TARGET_FILE:cpb1_fake_helper>)
+    # файл привязки версии 2 (§7.6) с поддельной защитой
+    add_executable(test_ble_pairing tests/test_ble_pairing.cpp)
+    target_link_libraries(test_ble_pairing PRIVATE feather_ble)
+    add_test(NAME ble_pairing COMMAND test_ble_pairing)
 
     if (WIN32)
         # Проверка родного Bluetooth на настоящем Windows без Signer:

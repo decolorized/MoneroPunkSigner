@@ -6,6 +6,7 @@
 #include "BlePairing.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -16,13 +17,40 @@
 #include <QSaveFile>
 #include <QSysInfo>
 
+#include "PairProtect.h"
 #include "cpb1_pc.h"
+#include "crypto/aead_chacha.h"
 
 namespace MwBle {
 
 namespace {
 
-constexpr int kVersion = 1;
+constexpr int kVersion = 1;          // содержимое (и весь файл без защиты)
+constexpr int kFileVersion = 2;      // зашифрованный конверт (§7.6)
+const char kAad[] = "ColdPunk pairing v2|";
+QString fixText()
+{
+    return QStringLiteral("pairing is off. To start again: «Forget paired devices» in Settings → ColdPunk, "
+                          "then remove this PC on the device and pair again with the code");
+}
+
+QByteArray randomBytes(int n)
+{
+    QByteArray b(n, 0);
+    for (int i = 0; i < n; i += 4) {
+        const quint32 v = QRandomGenerator::system()->generate();
+        for (int k = 0; k < 4 && i + k < n; ++k)
+            b[i + k] = char(v >> (8 * k));
+    }
+    return b;
+}
+
+QByteArray unb64(const QJsonValue &v, bool *ok)
+{
+    const auto r = QByteArray::fromBase64Encoding(v.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+    *ok = v.isString() && bool(r);
+    return r.decoded;
+}
 
 QByteArray fromHex32(const QJsonValue &v)
 {
@@ -51,9 +79,14 @@ BlePairing &BlePairing::instance()
     return s;
 }
 
-BlePairing::BlePairing(const QString &path)
-    : m_path(path)
+BlePairing::BlePairing(const QString &path, const QString &protect)
+    : m_path(path), m_want(protect)
 {
+}
+
+BlePairing::~BlePairing()
+{
+    clear();
 }
 
 QString BlePairing::defaultPath()
@@ -94,33 +127,126 @@ QString BlePairing::idFromName(const QString &advertised)
     return advertised.mid(pre.size()).trimmed();
 }
 
-// Файл читается при каждом обращении: его может менять mwlink.
-bool BlePairing::load()
+QString BlePairing::wanted() const
+{
+    return m_want.isEmpty() ? qEnvironmentVariable("COLDPUNK_PAIRING_PROTECT") : m_want;
+}
+
+void BlePairing::clear()
 {
     wipe(m_priv);
+    wipe(m_fk);
     m_devs.clear();
-    m_ok = false;
-    m_loaded = true;
+    m_meta = QJsonObject();
+    m_prot.clear();
+    m_have = false;
+}
+
+void BlePairing::lock(const QString &why)
+{
+    clear();
+    m_locked = why;
+    qWarning() << "[BlePairing]" << why;
+}
+
+// Файл перечитывается, только если изменился на диске (его может менять mwlink).
+BlePairing::Load BlePairing::load()
+{
     if (m_path.isEmpty())
-        return false;
+        return Load::None;
+    const QFileInfo fi(m_path);
+    if (!fi.exists()) {
+        clear();
+        m_locked.clear();
+        m_stampSize = -1;
+        return Load::None;
+    }
+    if ((m_have || !m_locked.isEmpty()) && fi.lastModified() == m_stampTime && fi.size() == m_stampSize)
+        return m_have ? Load::Ok : Load::Locked;
+    clear();
+    m_locked.clear();
+    m_stampTime = fi.lastModified();
+    m_stampSize = fi.size();
     QFile f(m_path);
-    if (!f.open(QIODevice::ReadOnly))
-        return false;
+    if (!f.open(QIODevice::ReadOnly)) {
+        lock(QStringLiteral("the pairing file %1 cannot be read (%2); %3").arg(m_path, f.errorString(), fixText()));
+        return Load::Locked;
+    }
     QByteArray raw = f.readAll();
-    QJsonParseError pe{};
-    const QJsonDocument doc = QJsonDocument::fromJson(raw, &pe);
+    const bool ok = parse(raw);
     raw.fill(0);
-    if (pe.error != QJsonParseError::NoError || !doc.isObject())
+    if (!ok)
+        return Load::Locked;
+    upgrade();
+    return Load::Ok;
+}
+
+bool BlePairing::parse(const QByteArray &raw)
+{
+    QJsonParseError pe{};
+    QJsonDocument doc = QJsonDocument::fromJson(raw, &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        lock(QStringLiteral("the pairing file %1 cannot be read (%2); %3").arg(m_path, pe.errorString(), fixText()));
         return false;
-    const QJsonObject o = doc.object();
-    if (o.value(QStringLiteral("version")).toInt(-1) != kVersion || !o.value(QStringLiteral("devices")).isArray())
-        return false;
+    }
+    QJsonObject o = doc.object();
+    QJsonObject meta;
+    QByteArray fk;
+    QString prot = QStringLiteral("none");
+    if (o.value(QStringLiteral("version")).toInt(-1) == kFileVersion) {
+        prot = o.value(QStringLiteral("protect")).toString();
+        PairProtect *b = pairProtectRank(prot) >= 1 ? pairProtect(prot) : nullptr;
+        if (!b) {
+            lock(pairProtectRank(prot) >= 1
+                     ? QStringLiteral("the pairing file is protected with %1, which this computer does not have; %2")
+                           .arg(pairProtectTitle(prot), fixText())
+                     : QStringLiteral("the pairing file uses an unknown protection «%1»; %2").arg(prot, fixText()));
+            return false;
+        }
+        QString why;
+        if (!b->unwrap(o, &fk, &why)) {
+            lock(QStringLiteral("%1; %2").arg(why, fixText()));
+            return false;
+        }
+        bool okN, okB;
+        const QByteArray nonce = unb64(o.value(QStringLiteral("nonce")), &okN);
+        const QByteArray box = unb64(o.value(QStringLiteral("box")), &okB);
+        const QByteArray aad = QByteArray(kAad) + prot.toLatin1();
+        QByteArray pt(qMax(0, int(box.size()) - 16), 0);
+        if (fk.size() != MW_AEAD_KEY_LEN || !okN || !okB || nonce.size() != MW_AEAD_NONCE_LEN || box.size() < 16
+            || mw_aead_chacha_open(reinterpret_cast<const uint8_t *>(fk.constData()),
+                                   reinterpret_cast<const uint8_t *>(nonce.constData()),
+                                   reinterpret_cast<const uint8_t *>(aad.constData()), size_t(aad.size()),
+                                   reinterpret_cast<const uint8_t *>(box.constData()), size_t(box.size()),
+                                   reinterpret_cast<uint8_t *>(pt.data())) != 0) {
+            wipe(fk);
+            lock(QStringLiteral("the pairing file %1 is damaged or was altered; %2").arg(m_path, fixText()));
+            return false;
+        }
+        doc = QJsonDocument::fromJson(pt, &pe);
+        pt.fill(0);
+        if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+            wipe(fk);
+            lock(QStringLiteral("the pairing file %1 is damaged or was altered; %2").arg(m_path, fixText()));
+            return false;
+        }
+        meta = o;
+        meta.remove(QStringLiteral("nonce"));
+        meta.remove(QStringLiteral("box"));
+        o = doc.object();
+    }
+    // содержимое версии 1 (pairing.py _check_plain)
     QByteArray priv = fromHex32(o.value(QStringLiteral("pc_priv")));
-    if (priv.size() != 32)
+    if (o.value(QStringLiteral("version")).toInt(-1) != kVersion || priv.size() != 32
+        || !o.value(QStringLiteral("devices")).isArray()) {
+        wipe(fk);
+        lock(QStringLiteral("the pairing file %1 is damaged; %2").arg(m_path, fixText()));
         return false;
+    }
+    QList<Record> devs;
     for (const QJsonValue &v : o.value(QStringLiteral("devices")).toArray()) {
         if (!v.isObject())
-            continue;   // pairing.py такие записи не пишет; при сохранении они пропадут
+            continue;
         const QJsonObject r = v.toObject();
         Record rec;
         rec.kind = r.value(QStringLiteral("kind")).toString();
@@ -130,24 +256,39 @@ bool BlePairing::load()
         rec.deviceId = r.value(QStringLiteral("device_id")).toString();
         rec.name = r.value(QStringLiteral("name")).toString();
         rec.added = qint64(r.value(QStringLiteral("added")).toDouble());
-        m_devs.append(rec);
+        devs.append(rec);
     }
     m_priv = priv;
     priv.fill(0);
-    m_ok = true;
+    m_devs = devs;
+    m_prot = prot;
+    m_meta = meta;
+    m_fk = fk;
+    wipe(fk);
+    m_have = true;
     return true;
 }
 
-bool BlePairing::save(QString *error)
+// Файл версии 1 (или слабее) -> выбранная защита. auto — только вверх; явная
+// COLDPUNK_PAIRING_PROTECT может и вниз. Ошибка оставляет файл как есть.
+void BlePairing::upgrade()
 {
-    const QFileInfo fi(m_path);
-    QDir dir = fi.absoluteDir();
-    if (!dir.exists() && !QDir().mkpath(dir.absolutePath())) {
-        if (error) *error = QStringLiteral("cannot create %1").arg(dir.absolutePath());
-        return false;
-    }
-    QFile::setPermissions(dir.absolutePath(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    QString err;
+    const QString want = choosePairProtection(wanted(), &err);
+    if (want.isEmpty())
+        return;
+    const QString cur = m_prot.isEmpty() ? QStringLiteral("none") : m_prot;
+    const bool isAuto = wanted().trimmed().isEmpty() || wanted().trimmed().toLower() == QLatin1String("auto");
+    if (want == cur || (isAuto && pairProtectRank(want) <= pairProtectRank(cur)))
+        return;
+    if (save(want, &err))
+        qInfo() << "[BlePairing] pairing file protection:" << cur << "->" << want;
+    else
+        qWarning() << "[BlePairing] cannot protect the pairing file with" << want << ":" << err;
+}
 
+QJsonObject BlePairing::plainJson() const
+{
     QJsonArray arr;
     for (const Record &r : m_devs) {
         QJsonObject o;
@@ -160,25 +301,129 @@ bool BlePairing::save(QString *error)
     }
     QJsonObject root;
     root.insert(QStringLiteral("version"), kVersion);
-    QString privHex = QString::fromLatin1(m_priv.toHex());
-    root.insert(QStringLiteral("pc_priv"), privHex);
+    root.insert(QStringLiteral("pc_priv"), QString::fromLatin1(m_priv.toHex()));
     root.insert(QStringLiteral("devices"), arr);
-    QByteArray text = QJsonDocument(root).toJson(QJsonDocument::Indented);
-    privHex.fill(QLatin1Char('0'));
+    return root;
+}
 
-    QSaveFile f(m_path);
-    bool ok = f.open(QIODevice::WriteOnly);
-    if (ok) {
-        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);   // 0600 до записи ключа
-        ok = f.write(text) == text.size() && f.commit();
+bool BlePairing::save(const QString &protectIn, QString *error)
+{
+    QString protect = protectIn;
+    if (protect.isEmpty()) {
+        protect = m_prot.isEmpty() ? choosePairProtection(wanted(), error) : m_prot;
+        if (protect.isEmpty())
+            return false;
     }
-    text.fill(0);
+    QByteArray plain = QJsonDocument(plainJson()).toJson(QJsonDocument::Compact);
+    QJsonObject out, meta;
+    QByteArray fk;
+    bool newMeta = false;
+    if (protect == QLatin1String("none")) {
+        out = QJsonDocument::fromJson(plain).object();
+    } else {
+        PairProtect *b = pairProtect(protect);
+        if (!b) {
+            plain.fill(0);
+            if (error) *error = QStringLiteral("pairing protection %1 is not available on this PC").arg(protect);
+            return false;
+        }
+        if (m_prot == protect && !m_meta.isEmpty() && m_fk.size() == MW_AEAD_KEY_LEN) {
+            meta = m_meta;
+            fk = m_fk;
+        } else {
+            fk = randomBytes(MW_AEAD_KEY_LEN);
+            meta.insert(QStringLiteral("version"), kFileVersion);
+            meta.insert(QStringLiteral("protect"), protect);
+            QString werr;
+            if (!b->wrap(fk, meta, &werr)) {
+                wipe(fk);
+                plain.fill(0);
+                const QString w = wanted().trimmed().toLower();
+                if ((w.isEmpty() || w == QLatin1String("auto")) && protect == QLatin1String("tpm")) {
+                    // auto: TPM есть, но ключи не создаёт — следующая по силе
+                    qWarning() << "[BlePairing] TPM refused:" << werr;
+                    b->markUnavailable();
+                    return save(choosePairProtection(wanted(), error), error);
+                }
+                if (error) *error = werr;
+                return false;
+            }
+            newMeta = true;
+        }
+        const QByteArray nonce = randomBytes(MW_AEAD_NONCE_LEN);
+        const QByteArray aad = QByteArray(kAad) + protect.toLatin1();
+        QByteArray box(plain.size() + 16, 0);
+        mw_aead_chacha_seal(reinterpret_cast<const uint8_t *>(fk.constData()),
+                            reinterpret_cast<const uint8_t *>(nonce.constData()),
+                            reinterpret_cast<const uint8_t *>(aad.constData()), size_t(aad.size()),
+                            reinterpret_cast<const uint8_t *>(plain.constData()), size_t(plain.size()),
+                            reinterpret_cast<uint8_t *>(box.data()));
+        out = meta;
+        out.insert(QStringLiteral("version"), kFileVersion);
+        out.insert(QStringLiteral("protect"), protect);
+        out.insert(QStringLiteral("nonce"), QString::fromLatin1(nonce.toBase64()));
+        out.insert(QStringLiteral("box"), QString::fromLatin1(box.toBase64()));
+    }
+    plain.fill(0);
+
+    const QFileInfo fi(m_path);
+    QDir dir = fi.absoluteDir();
+    bool ok = dir.exists() || QDir().mkpath(dir.absolutePath());
+    QString werr = ok ? QString() : QStringLiteral("cannot create %1").arg(dir.absolutePath());
+    QByteArray text;
+    if (ok) {
+        QFile::setPermissions(dir.absolutePath(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        text = QJsonDocument(out).toJson(QJsonDocument::Indented);
+        QSaveFile f(m_path);
+        ok = f.open(QIODevice::WriteOnly);
+        if (ok) {
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);   // 0600 до записи
+            ok = f.write(text) == text.size() && f.commit();
+        }
+        if (!ok)
+            werr = QStringLiteral("cannot write %1: %2").arg(m_path, f.errorString());
+        text.fill(0);
+    }
     if (!ok) {
-        if (error) *error = QStringLiteral("cannot write %1: %2").arg(m_path, f.errorString());
+        if (newMeta)
+            pairProtect(protect)->destroy(meta);
+        wipe(fk);
+        if (error) *error = werr;
         return false;
     }
     QFile::setPermissions(m_path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    const QString oldProt = m_prot;
+    const QJsonObject oldMeta = m_meta;
+    m_prot = protect;
+    m_meta = meta;
+    wipe(m_fk);
+    m_fk = fk;
+    wipe(fk);
+    const QFileInfo after(m_path);
+    m_stampTime = after.lastModified();
+    m_stampSize = after.size();
+    if (!oldMeta.isEmpty() && !oldProt.isEmpty() && oldProt != protect) {   // защита сменилась
+        if (PairProtect *ob = pairProtect(oldProt))
+            ob->destroy(oldMeta);
+    }
     return true;
+}
+
+QString BlePairing::protection()
+{
+    std::lock_guard<std::recursive_mutex> lk(m_mx);
+    switch (load()) {
+    case Load::None: return {};
+    case Load::Locked: return QStringLiteral("locked");
+    case Load::Ok: return m_prot;
+    }
+    return {};
+}
+
+QString BlePairing::lockedReason()
+{
+    std::lock_guard<std::recursive_mutex> lk(m_mx);
+    return load() == Load::Locked ? m_locked : QString();
 }
 
 QByteArray BlePairing::key(bool create, QString *error)
@@ -188,21 +433,26 @@ QByteArray BlePairing::key(bool create, QString *error)
         if (error) *error = QStringLiteral("pairing is off (COLDPUNK_PAIRING=off)");
         return {};
     }
-    if (load())
+    switch (load()) {
+    case Load::Ok:
         return m_priv;
+    case Load::Locked:
+        if (error) *error = m_locked;
+        return {};
+    case Load::None:
+        break;
+    }
     if (!create)
         return {};
-    // Нет файла (или он испорчен): новый ключ ПК, записей нет (как pairing.py).
-    QByteArray priv(32, 0);
-    QRandomGenerator::system()->fillRange(reinterpret_cast<quint32 *>(priv.data()), 8);
-    m_priv = priv;
-    priv.fill(0);
-    m_devs.clear();
-    if (!save(error)) {
-        wipe(m_priv);
+    // Нет файла: новый ключ ПК, записей нет (как pairing.py)
+    clear();
+    m_priv = randomBytes(32);
+    m_have = true;
+    if (!save(QString(), error)) {
+        clear();
+        m_stampSize = -1;
         return {};
     }
-    m_ok = true;
     return m_priv;
 }
 
@@ -221,7 +471,7 @@ QList<BlePairing::Record> BlePairing::devices(const QString &kind)
 {
     std::lock_guard<std::recursive_mutex> lk(m_mx);
     QList<Record> out;
-    if (!load())
+    if (load() != Load::Ok)
         return out;
     for (const Record &r : m_devs)
         if (kind.isEmpty() || r.kind == kind)
@@ -275,14 +525,19 @@ bool BlePairing::remember(const QString &kind, const QByteArray &devPub, const Q
     keep.append(rec);
     while (keep.size() > kMaxDevices)
         keep.removeFirst();
+    const QList<Record> old = m_devs;
     m_devs = keep;
-    return save(error);
+    if (!save(QString(), error)) {
+        m_devs = old;
+        return false;
+    }
+    return true;
 }
 
 int BlePairing::forget(const QString &kind, const QByteArray &devPub, const QString &deviceId)
 {
     std::lock_guard<std::recursive_mutex> lk(m_mx);
-    if (!load())
+    if (load() != Load::Ok)
         return 0;
     QList<Record> keep;
     int n = 0;
@@ -295,8 +550,14 @@ int BlePairing::forget(const QString &kind, const QByteArray &devPub, const QStr
             keep.append(r);
     }
     if (n) {
+        const QList<Record> old = m_devs;
         m_devs = keep;
-        save(nullptr);
+        QString err;
+        if (!save(QString(), &err)) {
+            m_devs = old;
+            qWarning() << "[BlePairing] cannot save:" << err;
+            return 0;
+        }
     }
     return n;
 }
@@ -304,12 +565,26 @@ int BlePairing::forget(const QString &kind, const QByteArray &devPub, const QStr
 bool BlePairing::forgetAll()
 {
     std::lock_guard<std::recursive_mutex> lk(m_mx);
-    wipe(m_priv);
-    m_devs.clear();
-    m_ok = false;
+    QJsonObject meta;
+    {
+        QFile f(m_path);
+        if (!m_path.isEmpty() && f.open(QIODevice::ReadOnly)) {
+            const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
+            if (d.isObject() && d.object().value(QStringLiteral("version")).toInt(-1) == kFileVersion)
+                meta = d.object();
+        }
+    }
+    clear();
+    m_locked.clear();
+    m_stampSize = -1;
     if (m_path.isEmpty())
         return false;
-    return QFile::remove(m_path);
+    const bool gone = QFile::remove(m_path);
+    if (!meta.isEmpty()) {
+        if (PairProtect *b = pairProtect(meta.value(QStringLiteral("protect")).toString()))
+            b->destroy(meta);
+    }
+    return gone;
 }
 
 } // namespace MwBle

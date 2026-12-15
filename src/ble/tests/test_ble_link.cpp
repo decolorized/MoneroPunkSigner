@@ -113,6 +113,7 @@ int main(int argc, char **argv)
     QTemporaryDir ptmp;
     // привязки теста — во временном файле, не в ~/.coldpunk пользователя
     qputenv("COLDPUNK_PAIRING", ptmp.filePath(QStringLiteral("pairing.json")).toLocal8Bit());
+    qputenv("COLDPUNK_PAIRING_PROTECT", "none");   // без TPM / связки ключей пользователя (их проверяет test_ble_pairing)
     QCoreApplication app(argc, argv);
     if (argc < 2) {
         std::printf("usage: test_ble_link <cpb1_fake_helper>\n");

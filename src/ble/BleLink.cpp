@@ -297,6 +297,14 @@ void BleLink::setupPairing(::cpb1_pc *pc, uint8_t infoFlags)
     BlePairing &store = BlePairing::instance();
     if (st.hs_version != 2 || !(infoFlags & CPB1_PC_INFO_PAIR) || !blePrefs().pairing || !store.usable())
         return;
+    if (store.protection() == QLatin1String("locked")) {
+        // §7.6: файл не открывается здесь — привязка выключена, файл не трогаем
+        qWarning() << "[BlePairing] pairing off for this connection:" << store.lockedReason();
+        emit pairingNotice(tr("The pairing file cannot be opened on this computer (it was made on another PC "
+                              "or user, or the TPM was cleared). Pairing is off. To start again: «Forget paired "
+                              "devices» in Settings → ColdPunk, then remove this PC on the device and pair again"));
+        return;
+    }
     const QString id = BlePairing::idFromName(m_chosen.name);
     QList<QByteArray> keys = m_noPairing ? QList<QByteArray>() : store.candidates(QStringLiteral("ble"), id);
     while (keys.size() > CPB1_PC_PAIR_DEVS)   // самые новые записи — в конце
